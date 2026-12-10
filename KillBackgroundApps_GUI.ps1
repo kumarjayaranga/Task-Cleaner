@@ -62,6 +62,8 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 
 public class TaskbarDetector {
     [DllImport("user32.dll", SetLastError = true)]
@@ -216,6 +218,11 @@ public class TaskbarDetector {
         "TextInputHost.exe", "dwm.exe", "winlogon.exe", "userinit.exe", "services.exe", "wininit.exe",
         "csrss.exe", "taskhostw.exe", "ctfmon.exe", "System", "[System Process]" };
 
+    // Windows parts kept by name whose web content runs in WebView2 child processes (Search, Quick Settings):
+    // those WebView2 processes are kept too, otherwise Windows simply rebuilds them straight away.
+    static readonly HashSet<string> WebViewHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "SearchHost.exe", "ShellHost.exe", "StartMenuExperienceHost.exe", "TextInputHost.exe" };
+
     /// PIDs that must never be terminated: every process with a visible window, the shell behind a
     /// console window, every terminal/shell, and the whole child tree of all of those.
     public static HashSet<int> GetProtectedPids(List<WinItem> windows) {
@@ -250,6 +257,11 @@ public class TaskbarDetector {
                 string.Equals(n, "OpenConsole.exe", StringComparison.OrdinalIgnoreCase)) && parents.TryGetValue(id, out pp)) roots.Add(pp);
         }
         foreach (var kv in names) if (TerminalRoots.Contains(kv.Value)) roots.Add(kv.Key);
+        foreach (var kv in names) {
+            string pn; int pp;
+            if (string.Equals(kv.Value, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase) && parents.TryGetValue(kv.Key, out pp) &&
+                names.TryGetValue(pp, out pn) && WebViewHosts.Contains(pn)) roots.Add(kv.Key);
+        }
 
         var result = new HashSet<int>();
         var queue = new Queue<int>();
@@ -263,6 +275,59 @@ public class TaskbarDetector {
         }
         return result;
     }
+
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    class MEMORYSTATUSEX {
+        public uint dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        public uint dwMemoryLoad; public ulong ullTotalPhys; public ulong ullAvailPhys;
+        public ulong ullTotalPageFile; public ulong ullAvailPageFile; public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+    /// Free physical memory right now, in bytes (Task Manager's "Available"). Measured before and after a purge
+    /// so the "Freed" figure is what Windows really got back, not an estimate.
+    public static long AvailablePhysicalMemory() {
+        var m = new MEMORYSTATUSEX();
+        return GlobalMemoryStatusEx(m) ? (long)m.ullAvailPhys : 0;
+    }
+
+    /// Ends processes the way Task Manager's End task does: first asks each one to close (WM_CLOSE to every one of
+    /// its top-level windows, hidden tray windows included, so it can save and exit cleanly), waits up to graceMs,
+    /// then force-ends whatever is still running. Returns the PIDs still alive afterwards (for example processes
+    /// that need administrator rights to end).
+    public static int[] Terminate(int[] pids, int graceMs) {
+        var procs = new List<Process>();
+        foreach (int id in pids) { try { procs.Add(Process.GetProcessById(id)); } catch { } }
+        var ids = new HashSet<uint>();
+        foreach (var p in procs) ids.Add((uint)p.Id);
+
+        if (graceMs > 0 && ids.Count > 0) {
+            EnumWindows((h, l) => {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (ids.Contains(pid)) PostMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < graceMs && !procs.TrueForAll(Exited)) Thread.Sleep(100);
+        }
+        foreach (var p in procs) { if (!Exited(p)) { try { p.Kill(); } catch { } } }
+
+        var survivors = new List<int>();
+        foreach (var p in procs) {
+            try { if (!p.WaitForExit(1000)) survivors.Add(p.Id); } catch { survivors.Add(p.Id); }
+            p.Dispose();
+        }
+        return survivors.ToArray();
+    }
+
+    static bool Exited(Process p) { try { return p.HasExited; } catch { return false; } }
 
     public static List<WinItem> GetTaskbarWindows() {
         var list = new List<WinItem>();
@@ -318,7 +383,10 @@ $coreOSWhitelist = @(
     "nvcontainer", "NVDisplay.Container", "atieclxx", "AudioCaptureService", "amdpmfservice", "amdpmfserviceuser",
     "StartMenuExperienceHost", "ShellExperienceHost", "RuntimeBroker",
     "powershell", "pwsh", "cmd", "conhost", "OpenConsole", "WindowsTerminal", "wt", "Antigravity IDE", "bash", "wsl", "git", "python", "pythonw", "Code", "language_server_windows_x64",
-    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service"
+    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service",
+    # Windows parts that break a feature when closed, or that Windows restarts within seconds anyway
+    "ShellHost", "DataExchangeHost", "TabTip", "SearchHost", "LockApp", "dllhost", "GameInputRawInputProxy",
+    "DefenderSessionHelper", "SecurityHealthSystray", "Narrator", "Magnify", "osk", "AtBroker"
 )
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -368,21 +436,20 @@ $ScanWork = {
     $targets = [System.Collections.Generic.List[object]]::new()
     $totalRamBytes = [long]0
 
-    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+    $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
+    foreach ($p in $allProcs) {
         $pname = $p.ProcessName
 
         # Skip if safe (by name, or because it belongs to a visible app / terminal)
         if ($safeProcNames.Contains($pname)) { continue }
         if ($protectedPids.Contains($p.Id)) { continue }
 
-        # Match: ANY process running in the user's session OR matching bloat/services in Session 0
+        # Match: ANY process running in the user's session, OR known Razer / Office / Gigabyte bloat in other
+        # sessions. Names must START with a vendor prefix (or match exactly), so an unrelated process that merely
+        # contains "rz" or "click" is safe.
         $isBloat = ($p.SessionId -eq $userSession) -or
-                   ($pname -like "*razer*") -or
-                   ($pname -like "*rz*") -or
-                   ($pname -like "*office*") -or
-                   ($pname -like "*click*") -or
-                   ($pname -like "*gbt*") -or
-                   ($pname -like "*gimate*")
+                   ($pname -match '^(Razer|Rz|GiMATE|Gbt)') -or
+                   (@('OfficeClickToRun', 'OfficeC2RClient', 'GameManagerService3') -contains $pname)
 
         if ($isBloat) {
             $targets.Add($p)
@@ -394,8 +461,22 @@ $ScanWork = {
     $protectedGroups = @(foreach ($g in ($protectedList | Group-Object Name)) {
         $first = $g.Group[0]
         $path = [LiquidGlass.ProcInfo]::ImagePath([int]$first.Id)
-        [PSCustomObject]@{ Name = $g.Name; Title = $first.Title; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path) }
+        [PSCustomObject]@{ Name = $g.Name; Title = $first.Title; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path); Kept = $false }
     })
+
+    # Apps you chose to keep (double-clicked, or listed in targets.json) that are running without a window. Names
+    # that are also built-in protections are left out: those are Windows itself, not your choice.
+    $coreSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($CoreWhitelist), [System.StringComparer]::OrdinalIgnoreCase)
+    $keptSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @($UserWhitelist)) { if ($item -and -not $coreSet.Contains([string]$item)) { [void]$keptSet.Add([string]$item) } }
+    $windowNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($protectedList | ForEach-Object { $_.Name }), [System.StringComparer]::OrdinalIgnoreCase)
+    $keptGroups = @(foreach ($g in ($allProcs | Where-Object { $keptSet.Contains($_.ProcessName) -and -not $windowNames.Contains($_.ProcessName) } | Group-Object ProcessName)) {
+        $path = $null
+        foreach ($p in $g.Group) { $path = [LiquidGlass.ProcInfo]::ImagePath([int]$p.Id); if ($path) { break } }
+        $noun = if ($g.Count -eq 1) { '1 process' } else { "$($g.Count) processes" }
+        [PSCustomObject]@{ Name = $g.Name; Title = "Always kept $([char]0x00B7) $noun"; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path); Kept = $true }
+    })
+    $protectedGroups = @($protectedGroups) + @($keptGroups)
 
     $targetGroups = @(foreach ($g in ($targets | Group-Object ProcessName)) {
         $bytes = [long]0
@@ -419,21 +500,38 @@ $ScanWork = {
 # Purge Action: NO MERCY WITH SUPERVISOR TERMINATION
 $PurgeWork = {
     param($Targets, $Services, $IsAdmin, $SafeNames, $ProtectedPids, $WhatIf)
-    $killedCount = 0
     $bytesFreed = [long]0
-    $protected = [System.Collections.Generic.HashSet[int]]::new()
-    foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) }
-    # Name-based clean-up that never touches a protected process (a visible app, a terminal, or anything inside one)
-    function Stop-UnprotectedByName([string]$name) {
-        foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-            if (-not $protected.Contains($p.Id)) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-        }
-    }
 
     if ($WhatIf) {
-        foreach ($t in $Targets) { $bytesFreed += $t.WorkingSet; $killedCount++ }
-        return @{ Killed = $killedCount; Bytes = $bytesFreed }
+        foreach ($t in $Targets) { $bytesFreed += $t.WorkingSet }
+        return @{ Killed = @($Targets).Count; Failed = 0; Bytes = $bytesFreed }
     }
+
+    # 0. The list on screen may be minutes old. Look at the screen again right now: anything that has opened a
+    #    window since the scan (a tray app you just opened, for example) is protected, together with everything
+    #    running inside it.
+    $protected = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) }
+    $safeSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($SafeNames), [System.StringComparer]::OrdinalIgnoreCase)
+    $windowsNow = [TaskbarDetector]::GetTaskbarWindows()
+    foreach ($id in [TaskbarDetector]::GetProtectedPids($windowsNow)) { [void]$protected.Add([int]$id) }
+    foreach ($w in $windowsNow) {
+        $p = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -notin @('powershell', 'pwsh', 'conhost', 'cmd')) { [void]$safeSet.Add($p.ProcessName) }
+    }
+
+    # Only what is still the same background process: skip PIDs that ended or now belong to a different program
+    $ids = [System.Collections.Generic.List[int]]::new()
+    $targetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($t in $Targets) {
+        if ($protected.Contains([int]$t.Id) -or $safeSet.Contains($t.Name)) { continue }
+        $now = Get-Process -Id $t.Id -ErrorAction SilentlyContinue
+        if (-not $now -or $now.ProcessName -ne $t.Name) { continue }
+        $ids.Add([int]$t.Id)
+        [void]$targetNames.Add($t.Name)
+    }
+
+    $availableBefore = [TaskbarDetector]::AvailablePhysicalMemory()
 
     # 1. Stop background services if Admin
     if ($IsAdmin) {
@@ -445,74 +543,57 @@ $PurgeWork = {
         }
     }
 
-    # 2. Terminate all target background processes (only the process itself: no /T, so a protected app that a
-    #    background process happened to launch - e.g. a terminal - survives)
-    $targetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($proc in $Targets) {
-        if ($protected.Contains([int]$proc.Id)) { continue }
-        try {
-            $bytesFreed += $proc.WorkingSet
-            [void]$targetNames.Add($proc.Name)
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            $killedCount++
-        } catch {}
-        try {
-            & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
-        } catch {}
+    # 2. End the background processes like Task Manager's End task: ask each to close so it can save, force-end
+    #    after 2 seconds. Only the process itself: no /T, so a protected app that a background process happened to
+    #    launch - e.g. a terminal - survives.
+    $survivors = @([TaskbarDetector]::Terminate($ids.ToArray(), 2000))
+    $killedCount = $ids.Count - $survivors.Count
+
+    # Name-based clean-up that never touches a protected process (a visible app, a terminal, or anything inside one)
+    function Stop-UnprotectedByName([string]$name) {
+        $victims = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { -not $protected.Contains($_.Id) } | ForEach-Object { $_.Id })
+        if ($victims.Count -gt 0) { [void][TaskbarDetector]::Terminate([int[]]$victims, 0) }
     }
 
-    # 3. Terminate SearchHost first if msedgewebview2 is targeted to stop instant resurrection
-    if ($targetNames.Contains("msedgewebview2") -or $targetNames.Contains("SearchHost")) {
-        Stop-UnprotectedByName "SearchHost"
-        Stop-UnprotectedByName "msedgewebview2"
-    }
-
-    # 4. Catch respawned instances of every target name (protected processes of the same name are kept)
+    # 3. Catch respawned instances of every target name (protected processes of the same name are kept)
     foreach ($tname in $targetNames) {
         Stop-UnprotectedByName $tname
     }
 
-    # 5. Clean up any lingering background msedge instances if Edge has no active taskbar window
-    $safeSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($SafeNames), [System.StringComparer]::OrdinalIgnoreCase)
+    # 4. Clean up any lingering background msedge instances if Edge has no window open right now
     if (-not $safeSet.Contains("msedge")) {
         Stop-UnprotectedByName "msedge"
     }
 
-    @{ Killed = $killedCount; Bytes = $bytesFreed }
+    # 5. What Windows really got back: free memory now minus free memory before. Shared memory and apps that
+    #    restart straight away no longer inflate the number.
+    Start-Sleep -Milliseconds 800
+    $bytesFreed = [math]::Max([long]0, [TaskbarDetector]::AvailablePhysicalMemory() - $availableBefore)
+
+    @{ Killed = $killedCount; Failed = $survivors.Count; Bytes = $bytesFreed }
 }
 
 $KillWork = {
     param($Name, $ProtectedPids, $IncludeProtected, $WhatIf)
-    $killed = 0
     $protected = [System.Collections.Generic.HashSet[int]]::new()
-    # Ending an app from the Protected tab is an explicit choice, so only background rows respect protection
-    if (-not $IncludeProtected) { foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) } }
+    # Ending an app from the Protected tab is an explicit choice, so only background rows respect protection.
+    # The list on screen may be old, so look at the screen again now: a row's app that has opened a window since
+    # the scan is kept.
+    if (-not $IncludeProtected) {
+        foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) }
+        foreach ($id in [TaskbarDetector]::GetProtectedPids([TaskbarDetector]::GetTaskbarWindows())) { [void]$protected.Add([int]$id) }
+    }
     $victims = @(Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { -not $protected.Contains($_.Id) })
     if ($WhatIf) {
-        return @{ Name = $Name; Killed = $victims.Count }
+        return @{ Name = $Name; Killed = $victims.Count; Failed = 0 }
     }
+    if ($victims.Count -eq 0) { return @{ Name = $Name; Killed = 0; Failed = 0 } }
 
-    # Supervisor termination for Edge webview / SearchHost (never touching protected processes)
-    if ($Name -eq "msedgewebview2" -or $Name -eq "SearchHost") {
-        foreach ($n in @("SearchHost", "msedgewebview2")) {
-            foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
-                if (-not $protected.Contains($p.Id)) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-            }
-        }
-    }
+    # Ask each instance to close first (it can save), force-end after 2 seconds, like Task Manager's End task
+    $ids = [int[]]@($victims | ForEach-Object { $_.Id })
+    $survivors = @([TaskbarDetector]::Terminate($ids, 2000))
 
-    foreach ($p in $victims) {
-        try {
-            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            $killed++
-        } catch {}
-        if ($IncludeProtected) {
-            # the user explicitly ended a visible app: take its whole tree down like Task Manager's End task
-            try { & taskkill.exe /F /PID $p.Id /T 2>$null | Out-Null } catch {}
-        }
-    }
-
-    @{ Name = $Name; Killed = $killed }
+    @{ Name = $Name; Killed = $ids.Count - $survivors.Count; Failed = $survivors.Count }
 }
 
 $script:Pool = [runspacefactory]::CreateRunspacePool(1, 3)
@@ -1129,7 +1210,7 @@ function New-Monogram([string]$name) {
 }
 
 function New-AppRow {
-    param([string]$Title, [string]$Subtitle, [string]$Trailing, [string]$Path, [string]$KillName, [bool]$Protected, [bool]$Last, [int]$Index)
+    param([string]$Title, [string]$Subtitle, [string]$Trailing, [string]$Path, [string]$KillName, [bool]$Protected, [bool]$Last, [int]$Index, [bool]$Kept = $false)
 
     $row = [System.Windows.Controls.Grid]::new()
     $row.Height = 46
@@ -1184,8 +1265,8 @@ function New-AppRow {
         $shield.Height = 14
         $shield.Stretch = 'Uniform'
         $shield.VerticalAlignment = 'Center'
-        $shield.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Green')
-        $shield.ToolTip = 'Protected: visible on screen or taskbar'
+        $shield.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, $(if ($Kept) { 'Blue' } else { 'Green' }))
+        $shield.ToolTip = if ($Kept) { 'Always kept: you chose to never close it' } else { 'Protected: visible on screen or taskbar' }
         $trail = $shield
     } else {
         $trail = [System.Windows.Controls.TextBlock]::new()
@@ -1235,7 +1316,10 @@ function New-AppRow {
         [void]$row.Children.Add($separator)
     }
 
-    $row.Tag = @{ Hover = $hover; End = $end }
+    $row.Tag = @{ Hover = $hover; End = $end; Name = $KillName; Title = $Title; Protected = $Protected; Kept = $Kept }
+    # Double-click moves a background app to Protected (always kept), or an always-kept app back to Background
+    $row.ToolTip = if (-not $Protected) { 'Double-click to always keep it (moves it to Protected)' } elseif ($Kept) { 'Double-click to stop keeping it (moves it back to Background)' } else { $null }
+    $row.Add_MouseLeftButtonDown({ param($s, $e) if ($e.ClickCount -eq 2) { $e.Handled = $true; Switch-KeptApp $s.Tag } })
     $row.Add_MouseEnter({ param($s, $e) Fade $s.Tag.Hover 1 110; Fade $s.Tag.End 1 140 })
     $row.Add_MouseLeave({ param($s, $e) Fade $s.Tag.Hover 0 220; Fade $s.Tag.End 0 200 })
 
@@ -1425,8 +1509,8 @@ function Update-FromScan($data) {
     $ui.TabProtectedCount.Text = "$($protected.Count)"
     $ui.TxtSubtitle.Text = switch ($protected.Count) {
         0 { 'No open apps to protect' }
-        1 { 'Protecting 1 open app' }
-        default { "Protecting $($protected.Count) open apps" }
+        1 { 'Protecting 1 app' }
+        default { "Protecting $($protected.Count) apps" }
     }
 
     $script:IconQueue.Clear()
@@ -1445,7 +1529,7 @@ function Update-FromScan($data) {
         $p = $protected[$i]
         $title = if ($p.Friendly) { $p.Friendly } else { $p.Name }
         $index = if ($script:ActiveTab -eq 'Protected') { $i } else { -1 }
-        [void]$ui.PnlProtectedApps.Children.Add((New-AppRow -Title $title -Subtitle $p.Title -Trailing '' -Path $p.Path -KillName $p.Name -Protected $true -Last ($i -eq $protected.Count - 1) -Index $index))
+        [void]$ui.PnlProtectedApps.Children.Add((New-AppRow -Title $title -Subtitle $p.Title -Trailing '' -Path $p.Path -KillName $p.Name -Protected $true -Last ($i -eq $protected.Count - 1) -Index $index -Kept ([bool]$p.Kept)))
     }
     if ($script:IconQueue.Count -gt 0) { $script:IconTimer.Start() }
 
@@ -1460,6 +1544,47 @@ function Get-UserWhitelist {
         if (Test-Path $configFile) { return @((Get-Content -Raw -Path $configFile | ConvertFrom-Json).whitelistProcesses) }
     } catch {}
     return @()
+}
+
+# Adds or removes one name in targets.json ("whitelistProcesses"). Returns $false, and leaves the file alone, if it
+# exists but can't be read as JSON (so a hand-edited file with a typo is never overwritten).
+function Set-KeptName([string]$Name, [bool]$Keep) {
+    $config = [PSCustomObject]@{ whitelistProcesses = @() }
+    if (Test-Path $configFile) {
+        try { $config = Get-Content -Raw -Path $configFile | ConvertFrom-Json } catch { return $false }
+        if (-not $config) { $config = [PSCustomObject]@{ whitelistProcesses = @() } }
+    }
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($config.whitelistProcesses)) { if ($item -and ([string]$item -ine $Name)) { $names.Add([string]$item) } }
+    if ($Keep) { $names.Add($Name) }
+
+    $others = @($config.PSObject.Properties | Where-Object { $_.Name -ne 'whitelistProcesses' })
+    if ($others.Count -gt 0) {
+        $config | Add-Member -NotePropertyName whitelistProcesses -NotePropertyValue $names.ToArray() -Force
+        $json = $config | ConvertTo-Json -Depth 10
+    } else {
+        # Same layout as the file ships with: one name per line
+        $json = "{`r`n  `"whitelistProcesses`": [`r`n" + (($names | ForEach-Object { '    ' + (ConvertTo-Json $_) }) -join ",`r`n") + "`r`n  ]`r`n}`r`n"
+    }
+    try { [System.IO.File]::WriteAllText($configFile, $json, [System.Text.UTF8Encoding]::new($false)) } catch { return $false }
+    return $true
+}
+
+# Double-click on a row: a background app becomes "always kept" (Protected tab), an always-kept app goes back
+function Switch-KeptApp($tag) {
+    if ($script:Busy -or -not $tag -or [string]::IsNullOrWhiteSpace($tag.Name)) { return }
+    if ($tag.Protected -and -not $tag.Kept) {
+        Show-Hud "$($tag.Title) Is Already Protected" 'Apps open on screen or in the taskbar are always kept.' 'info'
+        return
+    }
+    $keep = -not $tag.Protected
+    if (-not (Set-KeptName $tag.Name $keep)) {
+        Show-Hud "Couldn't Save" 'targets.json could not be read or written. Check it with Ctrl+,' 'warning'
+        return
+    }
+    if ($keep) { Show-Hud "Moved $($tag.Title) to Protected" 'It will never be closed. Double-click it there to undo.' 'success' }
+    else { Show-Hud "Moved $($tag.Title) to Background" 'Purge will close it again when it runs in the background.' 'info' }
+    Start-Scan
 }
 
 function Start-Scan {
@@ -1526,9 +1651,12 @@ function Kill-SpecificProcess ($procName, [bool]$includeProtected = $false) {
     Invoke-Async $KillWork @{ Name = $procName; ProtectedPids = @($script:ProtectedPids); IncludeProtected = $includeProtected; WhatIf = [bool]$SimulateOnly } {
         param($result)
         $n = if ($result) { [int]$result.Killed } else { 0 }
+        $failed = if ($result) { [int]$result.Failed } else { 0 }
         $what = if ($n -eq 1) { '1 instance' } else { "$n instances" }
         if ($SimulateOnly) { Show-Hud "Would End $($result.Name)" "$what $Dot simulation, nothing was closed" 'info' }
-        else { Show-Hud "Ended $($result.Name)" "$what terminated" 'success' }
+        elseif ($n -eq 0 -and $failed -gt 0) { Show-Hud "Couldn't End $($result.Name)" 'Windows refused to close it.' 'warning' }
+        elseif ($failed -gt 0) { Show-Hud "Ended $($result.Name)" "$what closed $Dot $failed refused to close" 'warning' }
+        else { Show-Hud "Ended $($result.Name)" "$what closed" 'success' }
         Invoke-Later 350 { Start-Scan }
     }
 }
@@ -1558,9 +1686,11 @@ function Start-Purge {
         param($result)
         $script:Busy = $false
         $killed = if ($result) { [int]$result.Killed } else { 0 }
+        $failed = if ($result) { [int]$result.Failed } else { 0 }
         $freed = Format-Bytes $(if ($result) { [double]$result.Bytes } else { 0 })
         $noun = if ($killed -eq 1) { 'process' } else { 'processes' }
-        if ($SimulateOnly) { Show-Hud "Would Free $freed" "$killed background $noun $Dot simulation" 'info' }
+        if ($SimulateOnly) { Show-Hud "Would Free About $freed" "$killed background $noun $Dot simulation" 'info' }
+        elseif ($failed -gt 0) { Show-Hud "Freed $freed" "Closed $killed background $noun $Dot $failed refused to close" 'warning' }
         else { Show-Hud "Freed $freed" "Closed $killed background $noun" 'success' }
         Update-PurgeButton
         # Allow OS kernel 600ms to finalize process teardown before updating the UI

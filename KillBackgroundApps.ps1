@@ -21,6 +21,8 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 
 public class TaskbarDetector {
     [DllImport("user32.dll", SetLastError = true)]
@@ -175,6 +177,11 @@ public class TaskbarDetector {
         "TextInputHost.exe", "dwm.exe", "winlogon.exe", "userinit.exe", "services.exe", "wininit.exe",
         "csrss.exe", "taskhostw.exe", "ctfmon.exe", "System", "[System Process]" };
 
+    // Windows parts kept by name whose web content runs in WebView2 child processes (Search, Quick Settings):
+    // those WebView2 processes are kept too, otherwise Windows simply rebuilds them straight away.
+    static readonly HashSet<string> WebViewHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "SearchHost.exe", "ShellHost.exe", "StartMenuExperienceHost.exe", "TextInputHost.exe" };
+
     /// PIDs that must never be terminated: every process with a visible window, the shell behind a
     /// console window, every terminal/shell, and the whole child tree of all of those.
     public static HashSet<int> GetProtectedPids(List<WinItem> windows) {
@@ -209,6 +216,11 @@ public class TaskbarDetector {
                 string.Equals(n, "OpenConsole.exe", StringComparison.OrdinalIgnoreCase)) && parents.TryGetValue(id, out pp)) roots.Add(pp);
         }
         foreach (var kv in names) if (TerminalRoots.Contains(kv.Value)) roots.Add(kv.Key);
+        foreach (var kv in names) {
+            string pn; int pp;
+            if (string.Equals(kv.Value, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase) && parents.TryGetValue(kv.Key, out pp) &&
+                names.TryGetValue(pp, out pn) && WebViewHosts.Contains(pn)) roots.Add(kv.Key);
+        }
 
         var result = new HashSet<int>();
         var queue = new Queue<int>();
@@ -222,6 +234,59 @@ public class TaskbarDetector {
         }
         return result;
     }
+
+    [DllImport("user32.dll")]
+    static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    class MEMORYSTATUSEX {
+        public uint dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+        public uint dwMemoryLoad; public ulong ullTotalPhys; public ulong ullAvailPhys;
+        public ulong ullTotalPageFile; public ulong ullAvailPageFile; public ulong ullTotalVirtual;
+        public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
+
+    /// Free physical memory right now, in bytes (Task Manager's "Available"). Measured before and after a purge
+    /// so the "Freed" figure is what Windows really got back, not an estimate.
+    public static long AvailablePhysicalMemory() {
+        var m = new MEMORYSTATUSEX();
+        return GlobalMemoryStatusEx(m) ? (long)m.ullAvailPhys : 0;
+    }
+
+    /// Ends processes the way Task Manager's End task does: first asks each one to close (WM_CLOSE to every one of
+    /// its top-level windows, hidden tray windows included, so it can save and exit cleanly), waits up to graceMs,
+    /// then force-ends whatever is still running. Returns the PIDs still alive afterwards (for example processes
+    /// that need administrator rights to end).
+    public static int[] Terminate(int[] pids, int graceMs) {
+        var procs = new List<Process>();
+        foreach (int id in pids) { try { procs.Add(Process.GetProcessById(id)); } catch { } }
+        var ids = new HashSet<uint>();
+        foreach (var p in procs) ids.Add((uint)p.Id);
+
+        if (graceMs > 0 && ids.Count > 0) {
+            EnumWindows((h, l) => {
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (ids.Contains(pid)) PostMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+                return true;
+            }, IntPtr.Zero);
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < graceMs && !procs.TrueForAll(Exited)) Thread.Sleep(100);
+        }
+        foreach (var p in procs) { if (!Exited(p)) { try { p.Kill(); } catch { } } }
+
+        var survivors = new List<int>();
+        foreach (var p in procs) {
+            try { if (!p.WaitForExit(1000)) survivors.Add(p.Id); } catch { survivors.Add(p.Id); }
+            p.Dispose();
+        }
+        return survivors.ToArray();
+    }
+
+    static bool Exited(Process p) { try { return p.HasExited; } catch { return false; } }
 
     public static List<WinItem> GetTaskbarWindows() {
         var list = new List<WinItem>();
@@ -281,7 +346,10 @@ $coreOSWhitelist = @(
     "nvcontainer", "NVDisplay.Container", "atieclxx", "AudioCaptureService", "amdpmfservice", "amdpmfserviceuser",
     "StartMenuExperienceHost", "ShellExperienceHost", "RuntimeBroker",
     "powershell", "pwsh", "cmd", "conhost", "OpenConsole", "WindowsTerminal", "wt", "Antigravity IDE", "bash", "wsl", "git", "python", "pythonw", "Code", "language_server_windows_x64",
-    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service"
+    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service",
+    # Windows parts that break a feature when closed, or that Windows restarts within seconds anyway
+    "ShellHost", "DataExchangeHost", "TabTip", "SearchHost", "LockApp", "dllhost", "GameInputRawInputProxy",
+    "DefenderSessionHelper", "SecurityHealthSystray", "Narrator", "Magnify", "osk", "AtBroker"
 )
 
 foreach ($item in $coreOSWhitelist) { [void]$safeProcNames.Add($item) }
@@ -299,6 +367,8 @@ $userSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 $toKill = @()
 $killedSummary = @{}
 $totalBytesFreed = 0
+$bloatPrefix = '^(Razer|Rz|GiMATE|Gbt)'
+$bloatNames = @('OfficeClickToRun', 'OfficeC2RClient', 'GameManagerService3')
 
 Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
     $proc = $_
@@ -307,13 +377,11 @@ Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
     if ($safeProcNames.Contains($pname)) { return }
     if ($protectedPids.Contains($proc.Id)) { return }
 
-    $isBloat = ($proc.SessionId -eq $userSession) -or 
-               ($pname -like "*razer*") -or 
-               ($pname -like "*rz*") -or 
-               ($pname -like "*office*") -or 
-               ($pname -like "*click*") -or 
-               ($pname -like "*gbt*") -or 
-               ($pname -like "*gimate*")
+    # Anything in your own session, plus known Razer / Office / Gigabyte bloat in other sessions. Names must START
+    # with a vendor prefix (or match exactly), so an unrelated process that merely contains "rz" or "click" is safe.
+    $isBloat = ($proc.SessionId -eq $userSession) -or
+               ($pname -match $bloatPrefix) -or
+               ($bloatNames -contains $pname)
 
     if ($isBloat) {
         $toKill += $proc
@@ -344,48 +412,46 @@ if ($isAdmin -and -not $WhatIf) {
     }
 }
 
-# 4. Terminate processes
-$killedCount = 0
+# 4. End processes the way Task Manager's End task does: ask each one to close (so it can save), force-end
+#    whatever is still running after 2 seconds, then count only the ones that are really gone
 $targetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-
+$targetInfo = @{}
 foreach ($proc in $toKill) {
-    $name = $proc.ProcessName
-    $ws = 0
+    $ws = [long]0
     try { $ws = $proc.WorkingSet64 } catch {}
-    $totalBytesFreed += $ws
-
-    if (-not $killedSummary.ContainsKey($name)) {
-        $killedSummary[$name] = [PSCustomObject]@{ Count = 0; Bytes = 0 }
-    }
-    $killedSummary[$name].Count++
-    $killedSummary[$name].Bytes += $ws
-    [void]$targetNames.Add($name)
-
-    if (-not $WhatIf) {
-        try {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            $killedCount++
-        } catch {}
-        try {
-            & taskkill.exe /F /PID $proc.Id 2>$null | Out-Null
-        } catch {}
-    } else {
-        $killedCount++
-    }
+    $targetInfo[[int]$proc.Id] = [PSCustomObject]@{ Name = $proc.ProcessName; Bytes = $ws }
+    [void]$targetNames.Add($proc.ProcessName)
 }
+
+$failedCount = 0
+if ($WhatIf) {
+    # Simulation: nothing is closed, so the best available figure is their current memory use
+    $closedIds = @($targetInfo.Keys)
+    foreach ($id in $closedIds) { $totalBytesFreed += $targetInfo[$id].Bytes }
+} else {
+    $availableBefore = [TaskbarDetector]::AvailablePhysicalMemory()
+    $survivors = [System.Collections.Generic.HashSet[int]]::new()
+    foreach ($id in [TaskbarDetector]::Terminate([int[]]@($targetInfo.Keys), 2000)) { [void]$survivors.Add($id) }
+    $closedIds = @($targetInfo.Keys | Where-Object { -not $survivors.Contains([int]$_) })
+    $failedCount = $survivors.Count
+}
+
+foreach ($id in $closedIds) {
+    $info = $targetInfo[$id]
+    if (-not $killedSummary.ContainsKey($info.Name)) {
+        $killedSummary[$info.Name] = [PSCustomObject]@{ Count = 0; Bytes = 0 }
+    }
+    $killedSummary[$info.Name].Count++
+    $killedSummary[$info.Name].Bytes += $info.Bytes
+}
+$killedCount = $closedIds.Count
 
 # Catch respawned instances by name - never touching a protected process (visible app, terminal, or anything inside one)
 function Stop-UnprotectedByName([string]$name) {
-    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-        if (-not $protectedPids.Contains($p.Id)) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
-    }
+    $ids = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { -not $protectedPids.Contains($_.Id) } | ForEach-Object { $_.Id })
+    if ($ids.Count -gt 0) { [void][TaskbarDetector]::Terminate([int[]]$ids, 0) }
 }
 if (-not $WhatIf) {
-    if ($targetNames.Contains("msedgewebview2") -or $targetNames.Contains("SearchHost")) {
-        Stop-UnprotectedByName "SearchHost"
-        Stop-UnprotectedByName "msedgewebview2"
-    }
-
     foreach ($tname in $targetNames) {
         Stop-UnprotectedByName $tname
     }
@@ -393,11 +459,18 @@ if (-not $WhatIf) {
     if (-not $safeProcNames.Contains("msedge")) {
         Stop-UnprotectedByName "msedge"
     }
+
+    # What Windows really got back: free memory now minus free memory before. Shared memory and apps that
+    # restart straight away no longer inflate the number.
+    Start-Sleep -Milliseconds 800
+    $totalBytesFreed = [math]::Max([long]0, [TaskbarDetector]::AvailablePhysicalMemory() - $availableBefore)
 }
 
 $mbFreed = [math]::Round($totalBytesFreed / 1MB, 1)
 $gbFreed = [math]::Round($totalBytesFreed / 1GB, 2)
 $freedText = if ($gbFreed -ge 1.0) { "$gbFreed GB" } else { "$mbFreed MB" }
+if ($WhatIf) { $freedText = "about $freedText" }
+$failedText = if ($failedCount -eq 1) { "1 couldn't be closed (needs administrator)." } elseif ($failedCount -gt 1) { "$failedCount couldn't be closed (need administrator)." } else { '' }
 
 # Formulate summary messages
 $killedAppsList = @()
@@ -420,6 +493,10 @@ if (-not $Quiet) {
     Write-Host $killedAppsStr -ForegroundColor White
     Write-Host "[RECLAIMED] Total RAM Freed:   " -NoNewline -ForegroundColor Green
     Write-Host "$freedText ($killedCount process instances)" -ForegroundColor White
+    if ($failedText) {
+        Write-Host "[SKIPPED] " -NoNewline -ForegroundColor Yellow
+        Write-Host $failedText -ForegroundColor White
+    }
     Write-Host "==========================================`n" -ForegroundColor Cyan
 }
 
@@ -462,7 +539,10 @@ if (-not $NoPopup) {
             $mainMessage = "Simulation $dot $killedCount background $noun would be closed."
         } elseif ($killedCount -gt 0) {
             $cardTitle = "Freed $freedText"
-            $mainMessage = "Closed $killedCount background $noun."
+            $mainMessage = "Closed $killedCount background $noun. $failedText".Trim()
+        } elseif ($failedCount -gt 0) {
+            $cardTitle = "Nothing Closed"
+            $mainMessage = $failedText
         } else {
             $cardTitle = "All Clear"
             $mainMessage = "No unnecessary background apps are running."

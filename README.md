@@ -23,11 +23,14 @@ To remove the shortcuts, run `Install.cmd -Uninstall`, then delete the folder.
 ## How it decides what is safe
 
 - **Protected:** every app with a window on screen or in the taskbar, including all of its helper processes. If Chrome is open, every Chrome process is kept.
-- **Protected:** core Windows processes (Explorer, the desktop window manager, security, audio, input, drivers) and developer tools listed in the scripts.
-- **Protected:** anything you add to `whitelistProcesses` in **`targets.json`** (use the process name without `.exe`).
+- **Protected:** core Windows processes (Explorer, the desktop window manager, security, audio, input, drivers), Windows parts that break a feature when closed (Quick Settings, drag-and-drop, the touch keyboard, Windows Search, Defender, accessibility tools) and developer tools listed in the scripts.
+- **Protected:** anything you double-click in the dashboard, or add yourself to `whitelistProcesses` in **`targets.json`** (use the process name without `.exe`).
 - **Closed by Purge:** everything else running in your session without a visible window (tray apps, updaters, launchers, helpers), plus known background bloat such as Razer, Office Click-to-Run and Gigabyte utilities.
+- **Checked again at the moment you click Purge:** an app that opened a window after the list was shown is kept.
 
-> ⚠️ Purge closes background apps immediately, like *End task*. Anything unsaved in an app that only lives in the tray can be lost. Add apps you always want running to `targets.json`.
+Purge works like Task Manager's *End task*: it first asks each app to close, so it can save and exit cleanly, and only force-closes the ones still running after 2 seconds. The **Freed** figure is measured: free memory after the purge minus free memory before.
+
+> ⚠️ An app that ignores the request to close is force-closed, so anything unsaved in an app that only lives in the tray can still be lost. Add apps you always want running to `targets.json`.
 
 **Try it safely first:** run the dashboard in simulation mode. It shows exactly what *would* be closed and closes nothing:
 
@@ -39,6 +42,7 @@ powershell -ExecutionPolicy Bypass -File .\KillBackgroundApps_GUI.ps1 -WhatIf
 
 - **Reclaimable memory** ring: how much RAM the background apps use right now.
 - **Background / Protected** tabs: every app with its real icon and name. Hover a row to end just that app.
+- **Double-click a background app** to always keep it: it moves to the Protected tab (blue shield) and is saved in `targets.json`, so Quick Purge keeps it too. Double-click it there to move it back.
 - **Purge**: closes all background apps and tells you how much memory was freed.
 - **Light and dark mode** follow Windows automatically. Force one with `-Theme Light` or `-Theme Dark`.
 - **Shortcuts:** `Ctrl+R` / `F5` rescan, `Ctrl+1` / `Ctrl+2` switch tabs, `Ctrl+,` edit `targets.json`, `Esc` close.

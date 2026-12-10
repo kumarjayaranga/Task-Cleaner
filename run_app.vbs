@@ -1,3 +1,5 @@
-Set objShell = CreateObject("Shell.Application")
+Set WshShell = CreateObject("WScript.Shell")
 strPath = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
-objShell.ShellExecute "powershell.exe", "-ExecutionPolicy Bypass -WindowStyle Hidden -File """ & strPath & "\KillBackgroundApps_GUI.ps1""", "", "runas", 1
+
+' Start without elevation: the dashboard asks for administrator itself, and keeps running in standard mode if you choose No
+WshShell.Run "powershell.exe -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & strPath & "\KillBackgroundApps_GUI.ps1""", 0, False
