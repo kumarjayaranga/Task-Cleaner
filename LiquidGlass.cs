@@ -598,6 +598,11 @@ float4 main(float2 uv : TEXCOORD) : COLOR
         public Brush TrackBrush { get { return (Brush)GetValue(TrackBrushProperty); } set { SetValue(TrackBrushProperty, value); } }
         public Color StartColor { get { return (Color)GetValue(StartColorProperty); } set { SetValue(StartColorProperty, value); } }
         public Color EndColor { get { return (Color)GetValue(EndColorProperty); } set { SetValue(EndColorProperty, value); } }
+        // Highlight: the share of the whole ring, at the end of the arc, drawn in HighlightColor
+        public static readonly DependencyProperty HighlightProperty = DependencyProperty.Register("Highlight", typeof(double), typeof(Ring), Md(0.0));
+        public static readonly DependencyProperty HighlightColorProperty = DependencyProperty.Register("HighlightColor", typeof(Color), typeof(Ring), Md(Color.FromRgb(255, 55, 95)));
+        public double Highlight { get { return (double)GetValue(HighlightProperty); } set { SetValue(HighlightProperty, value); } }
+        public Color HighlightColor { get { return (Color)GetValue(HighlightColorProperty); } set { SetValue(HighlightColorProperty, value); } }
 
         static Color Mix(Color a, Color b, double t)
         {
@@ -622,12 +627,15 @@ float4 main(float2 uv : TEXCOORD) : COLOR
             double p = Math.Max(0, Math.Min(1, Progress));
             if (p <= 0.0005) return;
             double sweep = p * 360.0;
+            double hl = Math.Max(0, Math.Min(p, Highlight)) * 360.0;
+            double hlStart = sweep - hl;
             int segs = Math.Max(1, (int)Math.Ceiling(sweep / 3.0));
             double step = sweep / segs;
             for (int i = 0; i < segs; i++)
             {
                 double a0 = i * step, a1 = Math.Min(sweep, (i + 1) * step + 0.6);
-                Color col = Mix(StartColor, EndColor, (i + 0.5) / segs);
+                bool inHl = hl > 0.5 && (a0 + step / 2) >= hlStart;
+                Color col = inHl ? HighlightColor : Mix(StartColor, EndColor, hlStart > 1 ? Math.Min(1.0, (a0 + step / 2) / hlStart) : (i + 0.5) / segs);
                 StreamGeometry g = new StreamGeometry();
                 using (StreamGeometryContext ctx = g.Open())
                 {
@@ -642,7 +650,7 @@ float4 main(float2 uv : TEXCOORD) : COLOR
             // round caps
             dc.DrawEllipse(new SolidColorBrush(StartColor), null, At(c, r, 0), sw / 2, sw / 2);
             Point end = At(c, r, sweep);
-            Color endCol = EndColor;
+            Color endCol = hl > 0.5 ? HighlightColor : EndColor;
             dc.DrawEllipse(new SolidColorBrush(Color.FromArgb(70, 0, 0, 0)), null, new Point(end.X + 0.6, end.Y + 1.0), sw / 2 + 0.6, sw / 2 + 0.6);
             dc.DrawEllipse(new SolidColorBrush(endCol), null, end, sw / 2, sw / 2);
         }

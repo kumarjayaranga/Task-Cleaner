@@ -2,7 +2,7 @@
 
 <h1 align="center">Safe Background Task Killer</h1>
 
-<p align="center">Free up memory on Windows by closing apps that are running in the background, while anything you have open on screen stays untouched.<br>With a clear <b>Liquid Glass</b> interface inspired by Apple's macOS Tahoe.</p>
+<p align="center">Inspect Windows processes and services, end a selected task, or clear eligible background apps.<br>With a clear <b>Liquid Glass</b> interface inspired by Apple's macOS Tahoe.</p>
 
 ---
 
@@ -12,40 +12,62 @@
 2. **Double-click `Install.cmd`**. It creates the shortcuts:
    - **Safe Background Task Killer**: the dashboard (Desktop + Start Menu)
    - **Safe Background Task Killer (Quick Purge)**: one click, no window, shows a small summary
-3. Open **Safe Background Task Killer** and click **Purge**.
+3. Open **Safe Background Task Killer**. Press **Ctrl+F** to find a task, or review **Background** before using **Purge**.
 
-Windows asks for administrator permission when the dashboard opens. Allow it so background *services* (Razer, Office Click-to-Run, etc.) can be stopped too. Choosing *No* still works; it just skips services.
+The dashboard requests administrator access through Windows UAC. Declining opens standard mode. Click **Run as admin** to ask again. The elevated window rescans, so you can check your selection before taking action. Run this app only from a trusted folder. The elevated dashboard runs the PowerShell and C# code in that folder.
+
+Quick Purge uses the permissions of its launcher. To request elevation for that command, use its `-Elevate` switch. The Quick Purge shortcut does not request elevation.
 
 To remove the shortcuts, run `Install.cmd -Uninstall`, then delete the folder.
 
 **Requirements:** Windows 10 or 11. Everything it needs is built into Windows: PowerShell 5.1 and .NET Framework 4.8. No downloads and no installers.
 
-## How it decides what is safe
+## Inspect and end a task
 
-- **Protected:** every app with a window on screen or in the taskbar, including all of its helper processes. If Chrome is open, every Chrome process is kept.
-- **Protected:** core Windows processes (Explorer, the desktop window manager, security, audio, input, drivers), Windows parts that break a feature when closed (Quick Settings, drag-and-drop, the touch keyboard, Windows Search, Defender, accessibility tools) and developer tools listed in the scripts.
-- **Protected:** anything you double-click in the dashboard, or add yourself to `whitelistProcesses` in **`targets.json`** (use the process name without `.exe`).
-- **Closed by Purge:** everything else running in your session without a visible window (tray apps, updaters, launchers, helpers), plus known background bloat such as Razer, Office Click-to-Run and Gigabyte utilities.
-- **Checked again at the moment you click Purge:** an app that opened a window after the list was shown is kept.
+- **All Running** (`Ctrl+3`) shows one row per process and one per active service. A service host has its own process row. Its memory appears only once on this tab. The other tabs group related instances, and can show a dedicated host under its service.
+- **Search** (`Ctrl+F`) matches the process name, display name, service, owner, path, parent, company or reason. A number matches an exact PID, including any service rows for that PID. Sort by RAM, CPU, I/O or name. Hover for owner, session, parent, start time and path when available. **F5** takes a new snapshot. The RAM ring updates live. Per-task CPU and I/O are samples taken during the scan.
+- The **× icon** opens a confirmation showing the selected IDs. On a grouped row, it applies to those instances as a group. For one process use **All Running**. **Try close** sends a close request, waits up to two seconds and can force-end the process if no responsive window remains. **Kill now** ends the selection immediately. Either option can lose unsaved work. Cancel leaves the selection running.
+- The **square icon** requests a stop for an eligible service through Windows. It checks for running dependents, verifies the service host and leaves startup settings unchanged. The dashboard never uses Kill to stop a service host.
+- A **padlock** marks a task unavailable for manual action, including critical or unverifiable processes, security tools, service hosts, essential components, other users' apps, the dashboard and its launch chain. A **shield with an up arrow** indicates a need for additional permissions. Administrator access does not guarantee access to every protected process. Windows can hide details or refuse an action.
+- **Red action icons** indicate tasks eligible at the last scan. **Gray action icons** allow a one-time manual action. Hover to see why Purge skips that task. Manual actions leave saved rules intact.
 
-Purge works like Task Manager's *End task*: it first asks each app to close, so it can save and exit cleanly, and only force-closes the ones still running after 2 seconds. The **Freed** figure is measured: free memory after the purge minus free memory before.
+## How Purge works
 
-> ⚠️ An app that ignores the request to close is force-closed, so anything unsaved in an app that only lives in the tray can still be lost. Add apps you always want running to `targets.json`.
+**Background** (`Ctrl+1`) lists potential targets first and skipped items below. **Protected** (`Ctrl+2`) includes open apps, terminal work and kept apps. Search filters only the All Running view. Purge checks the full set of eligible targets.
 
-**Try it safely first:** run the dashboard in simulation mode. It shows exactly what *would* be closed and closes nothing:
+The shared engine reads processes across sessions and Windows services that are running, paused or transitioning. It checks windows, parent relationships, user identity, service hosts, configuration and rules for Windows components, hardware, security, network connections and work in progress. If service discovery fails, it stops the scan. Missing or invalid `targets.json` blocks cleanup.
+
+The engine spares ordinary user apps for the first 20 seconds. It also spares instances of the same executable when one uses at least 20% of one CPU core, reads or writes a combined 1 MB/s, or cannot be sampled. These are short samples. A quiet app could still contain unsaved work. Claude and ChatGPT desktop apps follow the same background checks as other tray apps. A hidden session can lose work if the app is idle during sampling. Open or minimized windows, terminal jobs and saved keep rules take priority.
+
+Purge can close windowless user apps and selected updaters and utilities. **Scan and Purge** refreshes the eligible user apps when clicked, even if the previous scan found none. This includes apps you have since closed to the tray. The dashboard keeps system targets within the previous selection. The engine verifies PID and creation time before acting. Quick Purge uses the scan it just completed. Both check windows and service hosts again before closing processes. A one-time purge leaves newly started copies alone. Responsive windows such as save prompts are spared during automatic force closure.
+
+The pink part of the ring estimates the working sets of eligible targets. Shared memory and changes in other apps affect the result. **Freed** shows the positive change in available physical memory across the operation.
+
+### Saved rules and aggressive cleanup
+
+Double-click an eligible row in Background or Protected to keep or release it. The lists in `targets.json` apply by name to future runs, including Quick Purge. `whitelistProcesses` and `keepServices` keep items, while `releasedProcesses` and `releasedServices` allow automatic closure where the safety rules permit it. Windows essentials, security tools and detected active dependencies stay protected. Use `Ctrl+,` to inspect the file. Avoid releasing services that run work you need.
+
+**Hot Dang** asks before a more aggressive cleanup that can interrupt Windows features and vendor utilities. **Bodyguard** then watches for new background tasks and restarts. Turn it off with the shield button or close the dashboard. It attempts to restart automatic services it stopped under the additional Hot Dang rules. Some features may need a restart. Services you explicitly released are outside this restoration list.
+
+### Try it without closing tasks
+
+Run these commands from the application folder in Windows PowerShell 5.1.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\KillBackgroundApps_GUI.ps1 -WhatIf
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File .\KillBackgroundApps_GUI.ps1 -WhatIf
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\KillBackgroundApps.ps1 -WhatIf -NoPopup
 ```
 
-## The dashboard
+The dashboard simulation opens without a UAC prompt. Its Kill and Purge actions show previews and double-clicking does not change saved rules. Add `-Elevate` to preview administrator mode. Use `-NoAutoElevate` for a standard launch, and `-Theme Light` or `-Theme Dark` to override the system theme.
 
-- **Reclaimable memory** ring: how much RAM the background apps use right now.
-- **Background / Protected** tabs: every app with its real icon and name. Hover a row to end just that app.
-- **Double-click a background app** to always keep it: it moves to the Protected tab (blue shield) and is saved in `targets.json`, so Quick Purge keeps it too. Double-click it there to move it back.
-- **Purge**: closes all background apps and tells you how much memory was freed.
-- **Light and dark mode** follow Windows automatically. Force one with `-Theme Light` or `-Theme Dark`.
-- **Shortcuts:** `Ctrl+R` / `F5` rescan, `Ctrl+1` / `Ctrl+2` switch tabs, `Ctrl+,` edit `targets.json`, `Esc` close.
+### Verification
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Smoke.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Smoke.ps1 -LiveFixture
+```
+
+The first command checks the inventory and safety rules without closing anything. The second also creates two disposable instances of a temporary test app, checks that Kill ends exactly the selected one, and cleans up the other.
 
 ## Liquid Glass
 
@@ -57,9 +79,11 @@ The window is a clear pane of glass: whatever is behind it shows through. Its ed
 | --- | --- |
 | `Install.cmd` / `Install.ps1` | Creates or removes the shortcuts |
 | `KillBackgroundApps_GUI.ps1` | The dashboard |
-| `KillBackgroundApps.ps1` | Quick Purge (no window) plus its notification. Options: `-WhatIf`, `-NoPopup`, `-Quiet` |
-| `LiquidGlass.cs` | The glass rendering engine. It is compiled once into `%LOCALAPPDATA%\ProcessPurge` so later launches are fast |
-| `targets.json` | Your own never-close list (`whitelistProcesses`) |
+| `KillBackgroundApps.ps1` | Quick Purge (no window) plus its notification. Options include `-WhatIf`, `-NoPopup`, `-Quiet`, `-Elevate` |
+| `PurgeEngine.ps1` / `PurgeEngine.cs` | The scan and Purge engine shared by both: finds windows, lists every process and service, closes things safely |
+| `ProcessRules.ps1` | The rules: what is safe to close, and why everything else is kept |
+| `LiquidGlass.cs` | The glass rendering engine. The C# sources are compiled at launch |
+| `targets.json` | The keep lists (`whitelistProcesses`, `keepServices`) and released by you (`releasedProcesses`, `releasedServices`) |
 | `run_app.vbs`, `run_gui.vbs`, `run_silent.vbs` | Silent launchers used by the shortcuts |
 
 ## Privacy

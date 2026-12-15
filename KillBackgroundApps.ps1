@@ -1,7 +1,8 @@
 ﻿param(
     [switch]$WhatIf,
     [switch]$NoPopup,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$Elevate
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -14,488 +15,85 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]$identity
 $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# Win32 API detector type for Taskbar / Active Screen Windows
-if (-not ([System.Management.Automation.PSTypeName]'TaskbarDetector').Type) {
-    Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Threading;
-
-public class TaskbarDetector {
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool CloseDesktop(IntPtr hDesktop);
-
-    public delegate bool EnumDesktopWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumDesktopWindowsProc lpfn, IntPtr lParam);
-
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowTextLength(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsIconic(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out bool pvAttribute, int cbAttribute);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    public const int DWMWA_CLOAKED = 14;
-    public const int GWL_EXSTYLE = -20;
-    public const uint WS_EX_TOOLWINDOW = 0x00000080;
-    public const uint WS_EX_APPWINDOW = 0x00040000;
-    public const uint GW_OWNER = 4;
-
-    public class WinItem {
-        public uint Pid;
-        public string Title;
-        public bool IsIconic;
-    }
-
-    private static void CheckHwnd(IntPtr hWnd, List<WinItem> list, HashSet<uint> seenPids, uint currentPid) {
-        if (!IsWindowVisible(hWnd)) return;
-
-        int len = GetWindowTextLength(hWnd);
-        if (len == 0) return;
-
-        StringBuilder sb = new StringBuilder(len + 1);
-        GetWindowText(hWnd, sb, sb.Capacity);
-        string title = sb.ToString().Trim();
-        if (string.IsNullOrEmpty(title)) return;
-
-        if (title == "Program Manager" || title == "Windows Input Experience" || title == "Background Process Killer" || title == "Safe Background Task Killer") return;
-
-        bool cloaked = false;
-        DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(bool));
-        if (cloaked) return;
-
-        int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-        bool isTool = (exStyle & (int)WS_EX_TOOLWINDOW) != 0;
-        bool isApp = (exStyle & (int)WS_EX_APPWINDOW) != 0;
-
-        if (isTool && !isApp) return;
-
-        IntPtr owner = GetWindow(hWnd, GW_OWNER);
-        if (owner != IntPtr.Zero && !isApp) return;
-
-        bool isIconic = IsIconic(hWnd);
-
-        RECT rect;
-        GetWindowRect(hWnd, out rect);
-        int width = rect.Right - rect.Left;
-        int height = rect.Bottom - rect.Top;
-
-        if (isIconic || (width > 50 && height > 50)) {
-            uint pid = 0;
-            GetWindowThreadProcessId(hWnd, out pid);
-            if (pid > 0 && pid != currentPid && !seenPids.Contains(pid)) {
-                seenPids.Add(pid);
-                list.Add(new WinItem { Pid = pid, Title = title, IsIconic = isIconic });
-            }
-            // UWP / Store apps draw inside ApplicationFrameHost: also protect the real app process that owns the content
-            uint framePid = pid;
-            EnumChildWindows(hWnd, (child, lp) => {
-                uint cpid = 0;
-                GetWindowThreadProcessId(child, out cpid);
-                if (cpid > 0 && cpid != framePid && cpid != currentPid && !seenPids.Contains(cpid)) {
-                    seenPids.Add(cpid);
-                    list.Add(new WinItem { Pid = cpid, Title = title, IsIconic = isIconic });
-                }
-                return true;
-            }, IntPtr.Zero);
-        }
-    }
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
-
-    [DllImport("kernel32.dll")]
-    static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct PROCESSENTRY32W {
-        public uint dwSize; public uint cntUsage; public uint th32ProcessID; public IntPtr th32DefaultHeapID;
-        public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase;
-        public uint dwFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
-    }
-
-    // Terminals and shells: everything running inside them is interactive work (a dev server, a CLI, a script).
-    static readonly HashSet<string> TerminalRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "wslhost.exe",
-        "OpenConsole.exe", "conhost.exe", "WindowsTerminal.exe", "wt.exe" };
-
-    // Shell hosts launch nearly every app (tray apps included), so protection never flows through them.
-    static readonly HashSet<string> NoInherit = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "explorer.exe", "svchost.exe", "sihost.exe", "ApplicationFrameHost.exe", "RuntimeBroker.exe",
-        "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "ShellHost.exe",
-        "TextInputHost.exe", "dwm.exe", "winlogon.exe", "userinit.exe", "services.exe", "wininit.exe",
-        "csrss.exe", "taskhostw.exe", "ctfmon.exe", "System", "[System Process]" };
-
-    // Windows parts kept by name whose web content runs in WebView2 child processes (Search, Quick Settings):
-    // those WebView2 processes are kept too, otherwise Windows simply rebuilds them straight away.
-    static readonly HashSet<string> WebViewHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "SearchHost.exe", "ShellHost.exe", "StartMenuExperienceHost.exe", "TextInputHost.exe" };
-
-    /// PIDs that must never be terminated: every process with a visible window, the shell behind a
-    /// console window, every terminal/shell, and the whole child tree of all of those.
-    public static HashSet<int> GetProtectedPids(List<WinItem> windows) {
-        var names = new Dictionary<int, string>();
-        var parents = new Dictionary<int, int>();
-        IntPtr snap = CreateToolhelp32Snapshot(0x00000002 /*TH32CS_SNAPPROCESS*/, 0);
-        if (snap != IntPtr.Zero && snap != new IntPtr(-1)) {
-            try {
-                var e = new PROCESSENTRY32W();
-                e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
-                if (Process32FirstW(snap, ref e)) {
-                    do { names[(int)e.th32ProcessID] = e.szExeFile; parents[(int)e.th32ProcessID] = (int)e.th32ParentProcessID; }
-                    while (Process32NextW(snap, ref e));
-                }
-            } finally { CloseHandle(snap); }
-        }
-        var children = new Dictionary<int, List<int>>();
-        foreach (var kv in parents) {
-            if (kv.Value == kv.Key || !names.ContainsKey(kv.Value)) continue;
-            List<int> list;
-            if (!children.TryGetValue(kv.Value, out list)) { list = new List<int>(); children[kv.Value] = list; }
-            list.Add(kv.Key);
-        }
-
-        var roots = new List<int>();
-        roots.Add(System.Diagnostics.Process.GetCurrentProcess().Id);
-        foreach (var w in windows) {
-            int id = (int)w.Pid;
-            roots.Add(id);
-            string n; int pp;
-            if (names.TryGetValue(id, out n) && (string.Equals(n, "conhost.exe", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(n, "OpenConsole.exe", StringComparison.OrdinalIgnoreCase)) && parents.TryGetValue(id, out pp)) roots.Add(pp);
-        }
-        foreach (var kv in names) if (TerminalRoots.Contains(kv.Value)) roots.Add(kv.Key);
-        foreach (var kv in names) {
-            string pn; int pp;
-            if (string.Equals(kv.Value, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase) && parents.TryGetValue(kv.Key, out pp) &&
-                names.TryGetValue(pp, out pn) && WebViewHosts.Contains(pn)) roots.Add(kv.Key);
-        }
-
-        var result = new HashSet<int>();
-        var queue = new Queue<int>();
-        foreach (int r in roots) if (result.Add(r)) queue.Enqueue(r);
-        while (queue.Count > 0) {
-            int id = queue.Dequeue();
-            string n;
-            if (names.TryGetValue(id, out n) && NoInherit.Contains(n)) continue;
-            List<int> kids;
-            if (children.TryGetValue(id, out kids)) foreach (int c in kids) if (result.Add(c)) queue.Enqueue(c);
-        }
-        return result;
-    }
-
-    [DllImport("user32.dll")]
-    static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    class MEMORYSTATUSEX {
-        public uint dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-        public uint dwMemoryLoad; public ulong ullTotalPhys; public ulong ullAvailPhys;
-        public ulong ullTotalPageFile; public ulong ullAvailPageFile; public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
-
-    /// Free physical memory right now, in bytes (Task Manager's "Available"). Measured before and after a purge
-    /// so the "Freed" figure is what Windows really got back, not an estimate.
-    public static long AvailablePhysicalMemory() {
-        var m = new MEMORYSTATUSEX();
-        return GlobalMemoryStatusEx(m) ? (long)m.ullAvailPhys : 0;
-    }
-
-    /// Ends processes the way Task Manager's End task does: first asks each one to close (WM_CLOSE to every one of
-    /// its top-level windows, hidden tray windows included, so it can save and exit cleanly), waits up to graceMs,
-    /// then force-ends whatever is still running. Returns the PIDs still alive afterwards (for example processes
-    /// that need administrator rights to end).
-    public static int[] Terminate(int[] pids, int graceMs) {
-        var procs = new List<Process>();
-        foreach (int id in pids) { try { procs.Add(Process.GetProcessById(id)); } catch { } }
-        var ids = new HashSet<uint>();
-        foreach (var p in procs) ids.Add((uint)p.Id);
-
-        if (graceMs > 0 && ids.Count > 0) {
-            EnumWindows((h, l) => {
-                uint pid;
-                GetWindowThreadProcessId(h, out pid);
-                if (ids.Contains(pid)) PostMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
-                return true;
-            }, IntPtr.Zero);
-            var clock = Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < graceMs && !procs.TrueForAll(Exited)) Thread.Sleep(100);
-        }
-        foreach (var p in procs) { if (!Exited(p)) { try { p.Kill(); } catch { } } }
-
-        var survivors = new List<int>();
-        foreach (var p in procs) {
-            try { if (!p.WaitForExit(1000)) survivors.Add(p.Id); } catch { survivors.Add(p.Id); }
-            p.Dispose();
-        }
-        return survivors.ToArray();
-    }
-
-    static bool Exited(Process p) { try { return p.HasExited; } catch { return false; } }
-
-    public static List<WinItem> GetTaskbarWindows() {
-        var list = new List<WinItem>();
-        var seenPids = new HashSet<uint>();
-        uint currentPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-
-        IntPtr hDesk = OpenDesktop("Default", 0, false, 0x0100 | 0x0040 | 0x0001);
-        if (hDesk != IntPtr.Zero) {
-            EnumDesktopWindows(hDesk, (hWnd, lParam) => {
-                CheckHwnd(hWnd, list, seenPids, currentPid);
-                return true;
-            }, IntPtr.Zero);
-            CloseDesktop(hDesk);
-        } else {
-            EnumWindows((hWnd, lParam) => {
-                CheckHwnd(hWnd, list, seenPids, currentPid);
-                return true;
-            }, IntPtr.Zero);
-        }
-
-        return list;
-    }
-}
-"@
-}
-
-# 1. Detect open taskbar windows
-$taskbarWins = [TaskbarDetector]::GetTaskbarWindows()
-# Process-level protection: visible apps, terminals/shells and everything running inside them
-$protectedPids = [TaskbarDetector]::GetProtectedPids($taskbarWins)
-$safeProcNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$protectedAppDetails = @()
-
-foreach ($w in $taskbarWins) {
+# Quick Purge stays non-interactive by default. An explicit elevation request must succeed.
+if ($Elevate -and -not $isAdmin) {
+    $options = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$PSCommandPath"""
+    foreach ($flag in 'WhatIf','NoPopup','Quiet') { if ($PSBoundParameters[$flag]) { $options += " -$flag" } }
     try {
-        $proc = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue
-        if ($proc) {
-            $pname = $proc.ProcessName
-            if ($pname -in @("powershell", "pwsh", "cmd", "conhost")) { continue }
-
-            [void]$safeProcNames.Add($pname)
-            $protectedAppDetails += [PSCustomObject]@{
-                ProcessName = $pname
-                Title = $w.Title
-                Id = $proc.Id
-            }
-        }
-    } catch {}
+        $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $options -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop
+        exit $child.ExitCode
+    } catch { Write-Error 'Administrator access was not granted. Nothing was closed.'; exit 1 }
 }
 
-# Core system essentials to protect OS stability
-$coreOSWhitelist = @(
-    "System", "Idle", "Registry", "smss", "csrss", "wininit", "services", "lsass", "winlogon",
-    "fontdrvhost", "dwm", "sihost", "explorer", "svchost", "taskhostw",
-    "MsMpEng", "MpDefenderCoreService", "SecurityHealthService", "smartscreen",
-    "audiodg", "ctfmon", "TextInputHost",
-    "nvcontainer", "NVDisplay.Container", "atieclxx", "AudioCaptureService", "amdpmfservice", "amdpmfserviceuser",
-    "StartMenuExperienceHost", "ShellExperienceHost", "RuntimeBroker",
-    "powershell", "pwsh", "cmd", "conhost", "OpenConsole", "WindowsTerminal", "wt", "Antigravity IDE", "bash", "wsl", "git", "python", "pythonw", "Code", "language_server_windows_x64",
-    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service",
-    # Windows parts that break a feature when closed, or that Windows restarts within seconds anyway
-    "ShellHost", "DataExchangeHost", "TabTip", "SearchHost", "LockApp", "dllhost", "GameInputRawInputProxy",
-    "DefenderSessionHelper", "SecurityHealthSystray", "Narrator", "Magnify", "osk", "AtBroker"
-)
-
-foreach ($item in $coreOSWhitelist) { [void]$safeProcNames.Add($item) }
-# Extra never-kill names from targets.json ("whitelistProcesses")
+$abort = $null
 try {
-    $configFile = Join-Path $scriptDir "targets.json"
-    if (Test-Path $configFile) { foreach ($item in @((Get-Content -Raw -Path $configFile | ConvertFrom-Json).whitelistProcesses)) { if ($item) { [void]$safeProcNames.Add([string]$item) } } }
-} catch {}
-$userSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-[void]$safeProcNames.Add([System.Diagnostics.Process]::GetCurrentProcess().ProcessName)
-[void]$safeProcNames.Add("powershell")
-[void]$safeProcNames.Add("conhost")
+    if (-not ('TaskbarDetector' -as [type])) { Add-Type -Path (Join-Path $scriptDir 'PurgeEngine.cs') -ErrorAction Stop }
+    . (Join-Path $scriptDir 'PurgeEngine.ps1')
+    $cfg = Read-KeepConfig (Join-Path $scriptDir 'targets.json')
+    if ($cfg.Broken) { throw 'Check that targets.json exists and contains valid lists.' }
+    $userKeep = $cfg.Processes; $userKeepServices = $cfg.Services
+    $released = $cfg.Released; $releasedServices = $cfg.ReleasedServices
+} catch { $abort = "Nothing was closed. $($_.Exception.Message)" }
 
-# 2. NO MERCY: Target ANY process in user session or background bloat that is NOT in $safeProcNames
-$toKill = @()
-$killedSummary = @{}
-$totalBytesFreed = 0
-$bloatPrefix = '^(Razer|Rz|GiMATE|Gbt)'
-$bloatNames = @('OfficeClickToRun', 'OfficeC2RClient', 'GameManagerService3')
-
-Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
-    $proc = $_
-    $pname = $proc.ProcessName
-
-    if ($safeProcNames.Contains($pname)) { return }
-    if ($protectedPids.Contains($proc.Id)) { return }
-
-    # Anything in your own session, plus known Razer / Office / Gigabyte bloat in other sessions. Names must START
-    # with a vendor prefix (or match exactly), so an unrelated process that merely contains "rz" or "click" is safe.
-    $isBloat = ($proc.SessionId -eq $userSession) -or
-               ($pname -match $bloatPrefix) -or
-               ($bloatNames -contains $pname)
-
-    if ($isBloat) {
-        $toKill += $proc
-    }
-}
-
-# 3. Stop Services if Admin
-$servicesToStop = @(
-    "ClickToRunSvc",
-    "Razer Chroma SDK Diagnostic Service",
-    "Razer Chroma SDK Server",
-    "Razer Chroma SDK Service",
-    "Razer Chroma Stream Server",
-    "Razer Elevation Service",
-    "Razer Game Manager Service 3",
-    "RazerExperienceService",
-    "RGS",
-    "GiMATEService",
-    "GprocSrvc"
-)
-
-if ($isAdmin -and -not $WhatIf) {
-    foreach ($svc in $servicesToStop) {
-        try { 
-            Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue 
-            & sc.exe stop $svc 2>$null | Out-Null
-        } catch {}
-    }
-}
-
-# 4. End processes the way Task Manager's End task does: ask each one to close (so it can save), force-end
-#    whatever is still running after 2 seconds, then count only the ones that are really gone
-$targetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$targetInfo = @{}
-foreach ($proc in $toKill) {
-    $ws = [long]0
-    try { $ws = $proc.WorkingSet64 } catch {}
-    $targetInfo[[int]$proc.Id] = [PSCustomObject]@{ Name = $proc.ProcessName; Bytes = $ws }
-    [void]$targetNames.Add($proc.ProcessName)
-}
-
-$failedCount = 0
-if ($WhatIf) {
-    # Simulation: nothing is closed, so the best available figure is their current memory use
-    $closedIds = @($targetInfo.Keys)
-    foreach ($id in $closedIds) { $totalBytesFreed += $targetInfo[$id].Bytes }
+# 1. Scan everything: every process in every session and every running service, each with a verdict. Apps open on
+#    screen, terminals and everything inside them, Windows itself, drivers, security, audio, input, network, remote
+#    access and work in progress are kept. Without administrator rights only your own apps can be closed.
+if ($abort) {
+    $scan = @{ Items = @(); Targets = @(); ProcessCount = 0; ServiceCount = 0 }
 } else {
-    $availableBefore = [TaskbarDetector]::AvailablePhysicalMemory()
-    $survivors = [System.Collections.Generic.HashSet[int]]::new()
-    foreach ($id in [TaskbarDetector]::Terminate([int[]]@($targetInfo.Keys), 2000)) { [void]$survivors.Add($id) }
-    $closedIds = @($targetInfo.Keys | Where-Object { -not $survivors.Contains([int]$_) })
-    $failedCount = $survivors.Count
-}
-
-foreach ($id in $closedIds) {
-    $info = $targetInfo[$id]
-    if (-not $killedSummary.ContainsKey($info.Name)) {
-        $killedSummary[$info.Name] = [PSCustomObject]@{ Count = 0; Bytes = 0 }
+    try { $scan = Invoke-DeepScan -UserKeep $userKeep -UserKeepServices $userKeepServices -IsAdmin $isAdmin -Released $released -ReleasedServices $releasedServices }
+    catch {
+        $abort = "Nothing was closed. $($_.Exception.Message)"
+        $scan = @{ Items = @(); Targets = @(); ProcessCount = 0; ServiceCount = 0 }
     }
-    $killedSummary[$info.Name].Count++
-    $killedSummary[$info.Name].Bytes += $info.Bytes
 }
-$killedCount = $closedIds.Count
+$uniqueVisibleApps = @($scan.Items | Where-Object { $_.Protection -eq 'window' -and $_.Reason -like 'Open:*' } | ForEach-Object { $_.Name } | Sort-Object -Unique) -join ', '
+if ([string]::IsNullOrWhiteSpace($uniqueVisibleApps)) { $uniqueVisibleApps = "None detected" }
+$needsAdmin = @($scan.Items | Where-Object { $_.Closable -and $_.NeedsAdmin })
 
-# Catch respawned instances by name - never touching a protected process (visible app, terminal, or anything inside one)
-function Stop-UnprotectedByName([string]$name) {
-    $ids = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { -not $protectedPids.Contains($_.Id) } | ForEach-Object { $_.Id })
-    if ($ids.Count -gt 0) { [void][TaskbarDetector]::Terminate([int[]]$ids, 0) }
-}
-if (-not $WhatIf) {
-    foreach ($tname in $targetNames) {
-        Stop-UnprotectedByName $tname
-    }
-
-    if (-not $safeProcNames.Contains("msedge")) {
-        Stop-UnprotectedByName "msedge"
-    }
-
-    # What Windows really got back: free memory now minus free memory before. Shared memory and apps that
-    # restart straight away no longer inflate the number.
-    Start-Sleep -Milliseconds 800
-    $totalBytesFreed = [math]::Max([long]0, [TaskbarDetector]::AvailablePhysicalMemory() - $availableBefore)
-}
+# 2. Close them: services through Windows' Service Control Manager, processes the way Task Manager's End task does
+#    (ask to close so they can save, force-end after 2 seconds, never while a save prompt is showing). The scan above
+#    is a second or two old, so it is not repeated, but right before anything is ended the windows are checked again
+#    (an app that just opened one is left alone), each PID is checked to still be the same process, and Terminate
+#    refuses anything Windows marks as critical.
+$result = if ($abort) { @{ Closed = 0; Failed = 0; Bytes = 0; ClosedNames = @() } }
+          else { Invoke-DeepPurge -Listed $scan.Targets -UserKeep $userKeep -UserKeepServices $userKeepServices -IsAdmin $isAdmin -WhatIf ([bool]$WhatIf) -ListedIsFresh -Released $released -ReleasedServices $releasedServices }
+$killedCount = [int]$result.Closed
+$failedCount = [int]$result.Failed
+$totalBytesFreed = [long]$result.Bytes
+$closedNames = @($result.ClosedNames | Where-Object { $_ } | Sort-Object -Unique)
 
 $mbFreed = [math]::Round($totalBytesFreed / 1MB, 1)
 $gbFreed = [math]::Round($totalBytesFreed / 1GB, 2)
 $freedText = if ($gbFreed -ge 1.0) { "$gbFreed GB" } else { "$mbFreed MB" }
 if ($WhatIf) { $freedText = "about $freedText" }
-$failedText = if ($failedCount -eq 1) { "1 couldn't be closed (needs administrator)." } elseif ($failedCount -gt 1) { "$failedCount couldn't be closed (need administrator)." } else { '' }
+$failedText = if ($failedCount -eq 1) { "1 refused to close." } elseif ($failedCount -gt 1) { "$failedCount refused to close." } else { '' }
+$adminText = if ($needsAdmin.Count -gt 0) { "$($needsAdmin.Count) system item$(if ($needsAdmin.Count -ne 1) { 's' }) need administrator: open the dashboard to close them." } else { '' }
 
 # Formulate summary messages
-$killedAppsList = @()
-foreach ($key in ($killedSummary.Keys | Sort-Object)) {
-    $killedAppsList += "$key ($($killedSummary[$key].Count))"
-}
-$killedAppsStr = if ($killedAppsList.Count -gt 0) { $killedAppsList -join ", " } else { "None" }
-
-$uniqueVisibleApps = ($protectedAppDetails | Select-Object -ExpandProperty ProcessName -Unique) -join ", "
-if ([string]::IsNullOrWhiteSpace($uniqueVisibleApps)) { $uniqueVisibleApps = "None detected" }
+$killedAppsStr = if ($closedNames.Count -gt 0) { $closedNames -join ", " } else { "None" }
+$keptCount = @($scan.Items | Where-Object { -not $_.Closable }).Count
 
 # Console output
 if (-not $Quiet) {
     Write-Host "`n==========================================" -ForegroundColor Cyan
-    Write-Host "   NO-MERCY BACKGROUND PROCESS CLEANUP" -ForegroundColor White
+    Write-Host "   SAFE BACKGROUND PROCESS CLEANUP" -ForegroundColor White
     Write-Host "==========================================" -ForegroundColor Cyan
     Write-Host "[PROTECTED] Taskbar Windows:   " -NoNewline -ForegroundColor Green
     Write-Host $uniqueVisibleApps -ForegroundColor White
-    Write-Host "[TERMINATED] Background Targets:" -NoNewline -ForegroundColor Yellow
+    Write-Host $(if ($WhatIf) { '[SIMULATION] Would close:     ' } else { '[TERMINATED] Background targets: ' }) -NoNewline -ForegroundColor Yellow
     Write-Host $killedAppsStr -ForegroundColor White
-    Write-Host "[RECLAIMED] Total RAM Freed:   " -NoNewline -ForegroundColor Green
-    Write-Host "$freedText ($killedCount process instances)" -ForegroundColor White
-    if ($failedText) {
+    if ($WhatIf) { Write-Host "[ESTIMATE] $freedText in $killedCount targets. Nothing was closed." -ForegroundColor Green }
+    else { Write-Host "[RECLAIMED] $freedText ($killedCount closed)" -ForegroundColor Green }
+    Write-Host "[KEPT] Protected:              " -NoNewline -ForegroundColor Green
+    Write-Host "$keptCount items (Windows, drivers, security, audio, input, open apps...) of $($scan.ProcessCount) processes and $($scan.ServiceCount) services" -ForegroundColor White
+    if ($abort) {
+        Write-Host "[STOPPED] " -NoNewline -ForegroundColor Red
+        Write-Host $abort -ForegroundColor White
+    }
+    if ($failedText -or $adminText) {
         Write-Host "[SKIPPED] " -NoNewline -ForegroundColor Yellow
-        Write-Host $failedText -ForegroundColor White
+        Write-Host "$failedText $adminText".Trim() -ForegroundColor White
     }
     Write-Host "==========================================`n" -ForegroundColor Cyan
 }
@@ -505,24 +103,8 @@ if (-not $NoPopup) {
     try {
         Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml -ErrorAction SilentlyContinue
 
-        # Liquid Glass engine shared with the dashboard (compiled once into %LOCALAPPDATA%\ProcessPurge)
         if (-not ('LiquidGlass.GlassSurface' -as [type])) {
-            $engineSources = @(Join-Path $scriptDir "LiquidGlass.cs")
-            $engineRefs = @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml')
-            try {
-                $engineHash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash(
-                    [System.Text.Encoding]::UTF8.GetBytes((($engineSources | ForEach-Object { [System.IO.File]::ReadAllText($_) }) -join "`n")))).Replace('-', '').Substring(0, 16)
-                $engineCache = Join-Path $env:LOCALAPPDATA "ProcessPurge"
-                $engineDll = Join-Path $engineCache "LiquidGlass.$engineHash.dll"
-                if (-not (Test-Path $engineDll)) {
-                    New-Item -ItemType Directory -Path $engineCache -Force | Out-Null
-                    Add-Type -Path $engineSources -ReferencedAssemblies $engineRefs -OutputAssembly $engineDll -OutputType Library
-                }
-                if (-not ('LiquidGlass.GlassSurface' -as [type])) { Add-Type -Path $engineDll }
-            } catch {}
-            if (-not ('LiquidGlass.GlassSurface' -as [type])) {
-                Add-Type -Path $engineSources -ReferencedAssemblies $engineRefs
-            }
+            Add-Type -Path (Join-Path $scriptDir 'LiquidGlass.cs') -ReferencedAssemblies 'PresentationFramework','PresentationCore','WindowsBase','System.Xaml' -ErrorAction Stop
         }
         $light = $false
         try { $light = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -Name AppsUseLightTheme -ErrorAction Stop).AppsUseLightTheme -eq 1 } catch {}
@@ -533,16 +115,22 @@ if (-not $NoPopup) {
         }
 
         $dot = [string][char]0x00B7
-        $noun = if ($killedCount -eq 1) { 'process' } else { 'processes' }
-        if ($WhatIf) {
+        $noun = if ($killedCount -eq 1) { 'item' } else { 'items' }
+        if ($abort) {
+            $cardTitle = "Nothing Closed"
+            $mainMessage = $abort
+        } elseif ($WhatIf) {
             $cardTitle = "Ready to Free $freedText"
-            $mainMessage = "Simulation $dot $killedCount background $noun would be closed."
+            $mainMessage = "Simulation $dot $killedCount background $noun would be closed. $adminText".Trim()
         } elseif ($killedCount -gt 0) {
             $cardTitle = "Freed $freedText"
-            $mainMessage = "Closed $killedCount background $noun. $failedText".Trim()
+            $mainMessage = "Closed $killedCount background $noun. $failedText $adminText".Trim()
         } elseif ($failedCount -gt 0) {
             $cardTitle = "Nothing Closed"
-            $mainMessage = $failedText
+            $mainMessage = "$failedText $adminText".Trim()
+        } elseif ($needsAdmin.Count -gt 0) {
+            $cardTitle = "Nothing Closed Without Administrator"
+            $mainMessage = $adminText
         } else {
             $cardTitle = "All Clear"
             $mainMessage = "No unnecessary background apps are running."

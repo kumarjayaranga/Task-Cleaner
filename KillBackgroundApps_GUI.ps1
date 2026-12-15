@@ -1,29 +1,26 @@
-﻿[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+﻿param(
+    [ValidateSet('Auto','Light','Dark')][string]$Theme = 'Auto',
+    [switch]$WhatIf, [switch]$Elevate, [switch]$NoAutoElevate
+)
 
-# Self-elevate to Administrator if not already elevated (ensures Razer, Office, and background services can be stopped)
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ThemeOption = $Theme
+$SimulateOnly = [bool]$WhatIf
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$principal = [Security.Principal.WindowsPrincipal]$identity
-$isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-
-if (-not $isAdmin -and ($args -contains "-Elevate" -or -not ($args -contains "-NoAutoElevate"))) {
+$isAdmin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$script:DashboardPath = $PSCommandPath
+function Start-AdminDashboard {
+    # Forward only validated options. Never replay a pending Kill or Purge in the elevated instance.
+    $options = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$script:DashboardPath"" -NoAutoElevate -Theme $ThemeOption"
+    if ($SimulateOnly) { $options += ' -WhatIf' }
     try {
-        $forwardArgs = @($args | Where-Object { $_ -ne "-Elevate" -and $_ -ne "-NoAutoElevate" }) -join ' '
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = "powershell.exe"
-        $psi.Arguments = "-ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -NoAutoElevate $forwardArgs"
-        $psi.Verb = "RunAs"
-        [System.Diagnostics.Process]::Start($psi) | Out-Null
-        exit
-    } catch {
-        # User declined UAC, continue in standard mode
-    }
+        Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList $options -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
+        return $true
+    } catch { return $false }
 }
-
-# Options: -Theme Auto|Light|Dark   -WhatIf (simulate: nothing is terminated)
-$ThemeOption = 'Auto'
-$themeIndex = [Array]::IndexOf([string[]]@($args), '-Theme')
-if ($themeIndex -ge 0 -and $themeIndex + 1 -lt $args.Count) { $ThemeOption = [string]$args[$themeIndex + 1] }
-$SimulateOnly = $args -contains '-WhatIf'
+if (-not $isAdmin -and ($Elevate -or (-not $NoAutoElevate -and -not $SimulateOnly))) {
+    if (Start-AdminDashboard) { exit }
+}
 
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml -ErrorAction SilentlyContinue
 
@@ -35,565 +32,71 @@ $iconIcoPath = (Join-Path $scriptDir "icon.ico").Replace('\', '/')
 $Ellipsis = [string][char]0x2026
 $Dot = [string][char]0x00B7
 
-# Liquid Glass engine (LiquidGlass.cs). Compiled once per version into
-# %LOCALAPPDATA%\ProcessPurge and reused, so launches stay fast.
+# Load from the application source, never from an existing user-writable DLL cache.
 if (-not ('LiquidGlass.GlassSurface' -as [type])) {
-    $engineSources = @(Join-Path $scriptDir "LiquidGlass.cs")
-    $engineRefs = @('PresentationFramework', 'PresentationCore', 'WindowsBase', 'System.Xaml')
-    try {
-        $engineHash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash(
-            [System.Text.Encoding]::UTF8.GetBytes((($engineSources | ForEach-Object { [System.IO.File]::ReadAllText($_) }) -join "`n")))).Replace('-', '').Substring(0, 16)
-        $engineCache = Join-Path $env:LOCALAPPDATA "ProcessPurge"
-        $engineDll = Join-Path $engineCache "LiquidGlass.$engineHash.dll"
-        if (-not (Test-Path $engineDll)) {
-            New-Item -ItemType Directory -Path $engineCache -Force | Out-Null
-            Add-Type -Path $engineSources -ReferencedAssemblies $engineRefs -OutputAssembly $engineDll -OutputType Library
-        }
-        if (-not ('LiquidGlass.GlassSurface' -as [type])) { Add-Type -Path $engineDll }
-    } catch {}
-    if (-not ('LiquidGlass.GlassSurface' -as [type])) {
-        Add-Type -Path $engineSources -ReferencedAssemblies $engineRefs
-    }
+    Add-Type -Path (Join-Path $scriptDir 'LiquidGlass.cs') -ReferencedAssemblies 'PresentationFramework','PresentationCore','WindowsBase','System.Xaml' -ErrorAction Stop
 }
-# Win32 API detector type for Taskbar Windows & DWM Acrylic Blur
-if (-not ([System.Management.Automation.PSTypeName]'TaskbarDetector').Type) {
-    Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Threading;
-
-public class TaskbarDetector {
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern IntPtr OpenDesktop(string lpszDesktop, uint dwFlags, bool fInherit, uint dwDesiredAccess);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool CloseDesktop(IntPtr hDesktop);
-
-    public delegate bool EnumDesktopWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumDesktopWindowsProc lpfn, IntPtr lParam);
-
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowTextLength(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsIconic(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
-
-    [DllImport("dwmapi.dll")]
-    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out bool pvAttribute, int cbAttribute);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    public const int DWMWA_CLOAKED = 14;
-    public const int GWL_EXSTYLE = -20;
-    public const uint WS_EX_TOOLWINDOW = 0x00000080;
-    public const uint WS_EX_APPWINDOW = 0x00040000;
-    public const uint GW_OWNER = 4;
-
-    public class WinItem {
-        public uint Pid;
-        public string Title;
-        public bool IsIconic;
-    }
-
-    private static void CheckHwnd(IntPtr hWnd, List<WinItem> list, HashSet<uint> seenPids, uint currentPid) {
-        if (!IsWindowVisible(hWnd)) return;
-
-        int len = GetWindowTextLength(hWnd);
-        if (len == 0) return;
-
-        StringBuilder sb = new StringBuilder(len + 1);
-        GetWindowText(hWnd, sb, sb.Capacity);
-        string title = sb.ToString().Trim();
-        if (string.IsNullOrEmpty(title)) return;
-
-        if (title == "Program Manager" || title == "Windows Input Experience" || title == "Background Process Killer" || title == "Safe Background Task Killer") return;
-
-        bool cloaked = false;
-        DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out cloaked, sizeof(bool));
-        if (cloaked) return;
-
-        int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
-        bool isTool = (exStyle & (int)WS_EX_TOOLWINDOW) != 0;
-        bool isApp = (exStyle & (int)WS_EX_APPWINDOW) != 0;
-
-        if (isTool && !isApp) return;
-
-        IntPtr owner = GetWindow(hWnd, GW_OWNER);
-        if (owner != IntPtr.Zero && !isApp) return;
-
-        bool isIconic = IsIconic(hWnd);
-
-        RECT rect;
-        GetWindowRect(hWnd, out rect);
-        int width = rect.Right - rect.Left;
-        int height = rect.Bottom - rect.Top;
-
-        if (isIconic || (width > 50 && height > 50)) {
-            uint pid = 0;
-            GetWindowThreadProcessId(hWnd, out pid);
-            if (pid > 0 && pid != currentPid && !seenPids.Contains(pid)) {
-                seenPids.Add(pid);
-                list.Add(new WinItem { Pid = pid, Title = title, IsIconic = isIconic });
-            }
-            // UWP / Store apps draw inside ApplicationFrameHost: also protect the real app process that owns the content
-            uint framePid = pid;
-            EnumChildWindows(hWnd, (child, lp) => {
-                uint cpid = 0;
-                GetWindowThreadProcessId(child, out cpid);
-                if (cpid > 0 && cpid != framePid && cpid != currentPid && !seenPids.Contains(cpid)) {
-                    seenPids.Add(cpid);
-                    list.Add(new WinItem { Pid = cpid, Title = title, IsIconic = isIconic });
-                }
-                return true;
-            }, IntPtr.Zero);
-        }
-    }
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
-
-    [DllImport("kernel32.dll")]
-    static extern bool CloseHandle(IntPtr hObject);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct PROCESSENTRY32W {
-        public uint dwSize; public uint cntUsage; public uint th32ProcessID; public IntPtr th32DefaultHeapID;
-        public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase;
-        public uint dwFlags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
-    }
-
-    // Terminals and shells: everything running inside them is interactive work (a dev server, a CLI, a script).
-    static readonly HashSet<string> TerminalRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "cmd.exe", "powershell.exe", "pwsh.exe", "bash.exe", "wsl.exe", "wslhost.exe",
-        "OpenConsole.exe", "conhost.exe", "WindowsTerminal.exe", "wt.exe" };
-
-    // Shell hosts launch nearly every app (tray apps included), so protection never flows through them.
-    static readonly HashSet<string> NoInherit = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "explorer.exe", "svchost.exe", "sihost.exe", "ApplicationFrameHost.exe", "RuntimeBroker.exe",
-        "ShellExperienceHost.exe", "StartMenuExperienceHost.exe", "SearchHost.exe", "ShellHost.exe",
-        "TextInputHost.exe", "dwm.exe", "winlogon.exe", "userinit.exe", "services.exe", "wininit.exe",
-        "csrss.exe", "taskhostw.exe", "ctfmon.exe", "System", "[System Process]" };
-
-    // Windows parts kept by name whose web content runs in WebView2 child processes (Search, Quick Settings):
-    // those WebView2 processes are kept too, otherwise Windows simply rebuilds them straight away.
-    static readonly HashSet<string> WebViewHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "SearchHost.exe", "ShellHost.exe", "StartMenuExperienceHost.exe", "TextInputHost.exe" };
-
-    /// PIDs that must never be terminated: every process with a visible window, the shell behind a
-    /// console window, every terminal/shell, and the whole child tree of all of those.
-    public static HashSet<int> GetProtectedPids(List<WinItem> windows) {
-        var names = new Dictionary<int, string>();
-        var parents = new Dictionary<int, int>();
-        IntPtr snap = CreateToolhelp32Snapshot(0x00000002 /*TH32CS_SNAPPROCESS*/, 0);
-        if (snap != IntPtr.Zero && snap != new IntPtr(-1)) {
-            try {
-                var e = new PROCESSENTRY32W();
-                e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
-                if (Process32FirstW(snap, ref e)) {
-                    do { names[(int)e.th32ProcessID] = e.szExeFile; parents[(int)e.th32ProcessID] = (int)e.th32ParentProcessID; }
-                    while (Process32NextW(snap, ref e));
-                }
-            } finally { CloseHandle(snap); }
-        }
-        var children = new Dictionary<int, List<int>>();
-        foreach (var kv in parents) {
-            if (kv.Value == kv.Key || !names.ContainsKey(kv.Value)) continue;
-            List<int> list;
-            if (!children.TryGetValue(kv.Value, out list)) { list = new List<int>(); children[kv.Value] = list; }
-            list.Add(kv.Key);
-        }
-
-        var roots = new List<int>();
-        roots.Add(System.Diagnostics.Process.GetCurrentProcess().Id);
-        foreach (var w in windows) {
-            int id = (int)w.Pid;
-            roots.Add(id);
-            string n; int pp;
-            if (names.TryGetValue(id, out n) && (string.Equals(n, "conhost.exe", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(n, "OpenConsole.exe", StringComparison.OrdinalIgnoreCase)) && parents.TryGetValue(id, out pp)) roots.Add(pp);
-        }
-        foreach (var kv in names) if (TerminalRoots.Contains(kv.Value)) roots.Add(kv.Key);
-        foreach (var kv in names) {
-            string pn; int pp;
-            if (string.Equals(kv.Value, "msedgewebview2.exe", StringComparison.OrdinalIgnoreCase) && parents.TryGetValue(kv.Key, out pp) &&
-                names.TryGetValue(pp, out pn) && WebViewHosts.Contains(pn)) roots.Add(kv.Key);
-        }
-
-        var result = new HashSet<int>();
-        var queue = new Queue<int>();
-        foreach (int r in roots) if (result.Add(r)) queue.Enqueue(r);
-        while (queue.Count > 0) {
-            int id = queue.Dequeue();
-            string n;
-            if (names.TryGetValue(id, out n) && NoInherit.Contains(n)) continue;
-            List<int> kids;
-            if (children.TryGetValue(id, out kids)) foreach (int c in kids) if (result.Add(c)) queue.Enqueue(c);
-        }
-        return result;
-    }
-
-    [DllImport("user32.dll")]
-    static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    class MEMORYSTATUSEX {
-        public uint dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
-        public uint dwMemoryLoad; public ulong ullTotalPhys; public ulong ullAvailPhys;
-        public ulong ullTotalPageFile; public ulong ullAvailPageFile; public ulong ullTotalVirtual;
-        public ulong ullAvailVirtual; public ulong ullAvailExtendedVirtual;
-    }
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool GlobalMemoryStatusEx([In, Out] MEMORYSTATUSEX lpBuffer);
-
-    /// Free physical memory right now, in bytes (Task Manager's "Available"). Measured before and after a purge
-    /// so the "Freed" figure is what Windows really got back, not an estimate.
-    public static long AvailablePhysicalMemory() {
-        var m = new MEMORYSTATUSEX();
-        return GlobalMemoryStatusEx(m) ? (long)m.ullAvailPhys : 0;
-    }
-
-    /// Ends processes the way Task Manager's End task does: first asks each one to close (WM_CLOSE to every one of
-    /// its top-level windows, hidden tray windows included, so it can save and exit cleanly), waits up to graceMs,
-    /// then force-ends whatever is still running. Returns the PIDs still alive afterwards (for example processes
-    /// that need administrator rights to end).
-    public static int[] Terminate(int[] pids, int graceMs) {
-        var procs = new List<Process>();
-        foreach (int id in pids) { try { procs.Add(Process.GetProcessById(id)); } catch { } }
-        var ids = new HashSet<uint>();
-        foreach (var p in procs) ids.Add((uint)p.Id);
-
-        if (graceMs > 0 && ids.Count > 0) {
-            EnumWindows((h, l) => {
-                uint pid;
-                GetWindowThreadProcessId(h, out pid);
-                if (ids.Contains(pid)) PostMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
-                return true;
-            }, IntPtr.Zero);
-            var clock = Stopwatch.StartNew();
-            while (clock.ElapsedMilliseconds < graceMs && !procs.TrueForAll(Exited)) Thread.Sleep(100);
-        }
-        foreach (var p in procs) { if (!Exited(p)) { try { p.Kill(); } catch { } } }
-
-        var survivors = new List<int>();
-        foreach (var p in procs) {
-            try { if (!p.WaitForExit(1000)) survivors.Add(p.Id); } catch { survivors.Add(p.Id); }
-            p.Dispose();
-        }
-        return survivors.ToArray();
-    }
-
-    static bool Exited(Process p) { try { return p.HasExited; } catch { return false; } }
-
-    public static List<WinItem> GetTaskbarWindows() {
-        var list = new List<WinItem>();
-        var seenPids = new HashSet<uint>();
-        uint currentPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
-
-        IntPtr hDesk = OpenDesktop("Default", 0, false, 0x0100 | 0x0040 | 0x0001);
-        if (hDesk != IntPtr.Zero) {
-            EnumDesktopWindows(hDesk, (hWnd, lParam) => {
-                CheckHwnd(hWnd, list, seenPids, currentPid);
-                return true;
-            }, IntPtr.Zero);
-            CloseDesktop(hDesk);
-        } else {
-            EnumWindows((hWnd, lParam) => {
-                CheckHwnd(hWnd, list, seenPids, currentPid);
-                return true;
-            }, IntPtr.Zero);
-        }
-
-        return list;
-    }
+if (-not ('TaskbarDetector' -as [type])) { Add-Type -Path (Join-Path $scriptDir 'PurgeEngine.cs') -ErrorAction Stop }
+$EnginePath = Join-Path $scriptDir 'PurgeEngine.ps1'
+try { . $EnginePath }                           # section titles for the list headers (the work itself runs in the pool)
+catch {
+    # The dashboard starts hidden, so say why it can't open instead of quietly disappearing
+    [void][System.Windows.MessageBox]::Show("The safety rules could not be loaded, so nothing will be scanned or closed.`n`n$($_.Exception.Message)",
+        'Safe Background Task Killer', 'OK', 'Warning')
+    exit 1
 }
-"@
-}
+$script:Sections = $script:EngineSections
 
 [void][LiquidGlass.Lens]::Initialize()
 
-# Services to stop (Razer + Office + Gigabyte services)
-$script:CurrentTargetsToKill = @()
-$script:SafeProcNames = @()
-$script:ProtectedPids = @()
-$script:ServicesToStop = @(
-    "ClickToRunSvc",
-    "Razer Chroma SDK Diagnostic Service",
-    "Razer Chroma SDK Server",
-    "Razer Chroma SDK Service",
-    "Razer Chroma Stream Server",
-    "Razer Elevation Service",
-    "Razer Game Manager Service 3",
-    "RazerExperienceService",
-    "RGS",
-    "GiMATEService",
-    "GprocSrvc"
-)
-
-# Core OS Kernel and Driver infrastructure: NEVER KILL TO PREVENT CRASH
-$coreOSWhitelist = @(
-    "System", "Idle", "Registry", "smss", "csrss", "wininit", "services", "lsass", "winlogon",
-    "fontdrvhost", "dwm", "sihost", "explorer", "svchost", "taskhostw",
-    "MsMpEng", "MpDefenderCoreService", "SecurityHealthService", "smartscreen",
-    "audiodg", "ctfmon", "TextInputHost",
-    "nvcontainer", "NVDisplay.Container", "atieclxx", "AudioCaptureService", "amdpmfservice", "amdpmfserviceuser",
-    "StartMenuExperienceHost", "ShellExperienceHost", "RuntimeBroker",
-    "powershell", "pwsh", "cmd", "conhost", "OpenConsole", "WindowsTerminal", "wt", "Antigravity IDE", "bash", "wsl", "git", "python", "pythonw", "Code", "language_server_windows_x64",
-    "DAX3API", "GameInputRedistService", "GameInputSvc", "Gbt.GpuPowerGear.Proxy", "Gbt.GpuPowerGear.Service",
-    # Windows parts that break a feature when closed, or that Windows restarts within seconds anyway
-    "ShellHost", "DataExchangeHost", "TabTip", "SearchHost", "LockApp", "dllhost", "GameInputRawInputProxy",
-    "DefenderSessionHelper", "SecurityHealthSystray", "Narrator", "Magnify", "osk", "AtBroker"
-)
+$script:CurrentItems = @()
+$script:CurrentTargets = @()
 
 # ---------------------------------------------------------------------------------------------------------------
-# Background work (runs in a runspace pool so the glass UI never freezes). Logic mirrors the original synchronous
-# Scan-Processes / Purge / Kill-SpecificProcess code exactly.
+# Background work (runs in a runspace pool so the glass UI never freezes). Each block loads the shared engine.
 # ---------------------------------------------------------------------------------------------------------------
+# Released / ReleasedServices: protected items the user released by double-click. HotDang: Hot Dang mode is on.
 $ScanWork = {
-    param($CoreWhitelist, $UserWhitelist)
-    $userSession = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
-
-    # 1. Detect ALL windows currently open on the Taskbar or Desktop
-    $taskbarWins = [TaskbarDetector]::GetTaskbarWindows()
-    # Process-level protection: visible apps, terminals/shells and everything running inside them
-    $protectedPids = [TaskbarDetector]::GetProtectedPids($taskbarWins)
-    $safeProcNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $protectedList = [System.Collections.Generic.List[object]]::new()
-
-    foreach ($w in $taskbarWins) {
-        try {
-            $proc = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue
-            if ($proc) {
-                $pname = $proc.ProcessName
-                if ($pname -in @("powershell", "pwsh", "conhost", "cmd")) { continue }
-
-                [void]$safeProcNames.Add($pname)
-                $protectedList.Add([PSCustomObject]@{
-                    Name = $pname
-                    Title = $w.Title
-                    Id = $proc.Id
-                })
-            }
-        } catch {}
-    }
-
-    # Add core OS infrastructure to safe set
-    foreach ($item in $CoreWhitelist) {
-        [void]$safeProcNames.Add($item)
-    }
-    foreach ($item in @($UserWhitelist)) {
-        if ($item) { [void]$safeProcNames.Add([string]$item) }
-    }
-    [void]$safeProcNames.Add([System.Diagnostics.Process]::GetCurrentProcess().ProcessName)
-    [void]$safeProcNames.Add("powershell")
-    [void]$safeProcNames.Add("conhost")
-
-    # 2. NO MERCY: Target ANY process in user session or background bloat that is NOT in $safeProcNames
-    $targets = [System.Collections.Generic.List[object]]::new()
-    $totalRamBytes = [long]0
-
-    $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
-    foreach ($p in $allProcs) {
-        $pname = $p.ProcessName
-
-        # Skip if safe (by name, or because it belongs to a visible app / terminal)
-        if ($safeProcNames.Contains($pname)) { continue }
-        if ($protectedPids.Contains($p.Id)) { continue }
-
-        # Match: ANY process running in the user's session, OR known Razer / Office / Gigabyte bloat in other
-        # sessions. Names must START with a vendor prefix (or match exactly), so an unrelated process that merely
-        # contains "rz" or "click" is safe.
-        $isBloat = ($p.SessionId -eq $userSession) -or
-                   ($pname -match '^(Razer|Rz|GiMATE|Gbt)') -or
-                   (@('OfficeClickToRun', 'OfficeC2RClient', 'GameManagerService3') -contains $pname)
-
-        if ($isBloat) {
-            $targets.Add($p)
-            try { $totalRamBytes += $p.WorkingSet64 } catch {}
-        }
-    }
-
-    # Presentation data: friendly names, image paths (for icons) and per-app totals
-    $protectedGroups = @(foreach ($g in ($protectedList | Group-Object Name)) {
-        $first = $g.Group[0]
-        $path = [LiquidGlass.ProcInfo]::ImagePath([int]$first.Id)
-        [PSCustomObject]@{ Name = $g.Name; Title = $first.Title; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path); Kept = $false }
-    })
-
-    # Apps you chose to keep (double-clicked, or listed in targets.json) that are running without a window. Names
-    # that are also built-in protections are left out: those are Windows itself, not your choice.
-    $coreSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($CoreWhitelist), [System.StringComparer]::OrdinalIgnoreCase)
-    $keptSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($item in @($UserWhitelist)) { if ($item -and -not $coreSet.Contains([string]$item)) { [void]$keptSet.Add([string]$item) } }
-    $windowNames = [System.Collections.Generic.HashSet[string]]::new([string[]]@($protectedList | ForEach-Object { $_.Name }), [System.StringComparer]::OrdinalIgnoreCase)
-    $keptGroups = @(foreach ($g in ($allProcs | Where-Object { $keptSet.Contains($_.ProcessName) -and -not $windowNames.Contains($_.ProcessName) } | Group-Object ProcessName)) {
-        $path = $null
-        foreach ($p in $g.Group) { $path = [LiquidGlass.ProcInfo]::ImagePath([int]$p.Id); if ($path) { break } }
-        $noun = if ($g.Count -eq 1) { '1 process' } else { "$($g.Count) processes" }
-        [PSCustomObject]@{ Name = $g.Name; Title = "Always kept $([char]0x00B7) $noun"; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path); Kept = $true }
-    })
-    $protectedGroups = @($protectedGroups) + @($keptGroups)
-
-    $targetGroups = @(foreach ($g in ($targets | Group-Object ProcessName)) {
-        $bytes = [long]0
-        foreach ($p in $g.Group) { try { $bytes += $p.WorkingSet64 } catch {} }
-        $path = $null
-        foreach ($p in $g.Group) { $path = [LiquidGlass.ProcInfo]::ImagePath([int]$p.Id); if ($path) { break } }
-        [PSCustomObject]@{ Name = $g.Name; Count = $g.Count; Bytes = $bytes; Path = $path; Friendly = [LiquidGlass.ProcInfo]::FriendlyName($path) }
-    })
-
-    @{
-        Safe          = @($safeProcNames)
-        ProtectedPids = @($protectedPids)
-        Protected     = $protectedGroups
-        Targets       = $targets.ToArray()
-        TargetGroups  = @($targetGroups | Sort-Object -Property Bytes -Descending)
-        TotalBytes    = $totalRamBytes
-        PhysicalBytes = [LiquidGlass.Native]::TotalPhysicalMemory()
-    }
+    param($EnginePath, $UserKeep, $UserKeepServices, $IsAdmin, $Released, $ReleasedServices, $HotDang)
+    . $EnginePath
+    $ErrorActionPreference = 'Stop'
+    $data = Invoke-DeepScan -UserKeep $UserKeep -UserKeepServices $UserKeepServices -IsAdmin $IsAdmin -Released $Released -ReleasedServices $ReleasedServices -HotDang:([bool]$HotDang)
+    $data.Running = @(Get-RunningItems $data)
+    $data
 }
 
-# Purge Action: NO MERCY WITH SUPERVISOR TERMINATION
 $PurgeWork = {
-    param($Targets, $Services, $IsAdmin, $SafeNames, $ProtectedPids, $WhatIf)
-    $bytesFreed = [long]0
-
-    if ($WhatIf) {
-        foreach ($t in $Targets) { $bytesFreed += $t.WorkingSet }
-        return @{ Killed = @($Targets).Count; Failed = 0; Bytes = $bytesFreed }
-    }
-
-    # 0. The list on screen may be minutes old. Look at the screen again right now: anything that has opened a
-    #    window since the scan (a tray app you just opened, for example) is protected, together with everything
-    #    running inside it.
-    $protected = [System.Collections.Generic.HashSet[int]]::new()
-    foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) }
-    $safeSet = [System.Collections.Generic.HashSet[string]]::new([string[]]@($SafeNames), [System.StringComparer]::OrdinalIgnoreCase)
-    $windowsNow = [TaskbarDetector]::GetTaskbarWindows()
-    foreach ($id in [TaskbarDetector]::GetProtectedPids($windowsNow)) { [void]$protected.Add([int]$id) }
-    foreach ($w in $windowsNow) {
-        $p = Get-Process -Id $w.Pid -ErrorAction SilentlyContinue
-        if ($p -and $p.ProcessName -notin @('powershell', 'pwsh', 'conhost', 'cmd')) { [void]$safeSet.Add($p.ProcessName) }
-    }
-
-    # Only what is still the same background process: skip PIDs that ended or now belong to a different program
-    $ids = [System.Collections.Generic.List[int]]::new()
-    $targetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($t in $Targets) {
-        if ($protected.Contains([int]$t.Id) -or $safeSet.Contains($t.Name)) { continue }
-        $now = Get-Process -Id $t.Id -ErrorAction SilentlyContinue
-        if (-not $now -or $now.ProcessName -ne $t.Name) { continue }
-        $ids.Add([int]$t.Id)
-        [void]$targetNames.Add($t.Name)
-    }
-
-    $availableBefore = [TaskbarDetector]::AvailablePhysicalMemory()
-
-    # 1. Stop background services if Admin
-    if ($IsAdmin) {
-        foreach ($svc in $Services) {
-            try {
-                Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
-                & sc.exe stop $svc 2>$null | Out-Null
-            } catch {}
-        }
-    }
-
-    # 2. End the background processes like Task Manager's End task: ask each to close so it can save, force-end
-    #    after 2 seconds. Only the process itself: no /T, so a protected app that a background process happened to
-    #    launch - e.g. a terminal - survives.
-    $survivors = @([TaskbarDetector]::Terminate($ids.ToArray(), 2000))
-    $killedCount = $ids.Count - $survivors.Count
-
-    # Name-based clean-up that never touches a protected process (a visible app, a terminal, or anything inside one)
-    function Stop-UnprotectedByName([string]$name) {
-        $victims = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { -not $protected.Contains($_.Id) } | ForEach-Object { $_.Id })
-        if ($victims.Count -gt 0) { [void][TaskbarDetector]::Terminate([int[]]$victims, 0) }
-    }
-
-    # 3. Catch respawned instances of every target name (protected processes of the same name are kept)
-    foreach ($tname in $targetNames) {
-        Stop-UnprotectedByName $tname
-    }
-
-    # 4. Clean up any lingering background msedge instances if Edge has no window open right now
-    if (-not $safeSet.Contains("msedge")) {
-        Stop-UnprotectedByName "msedge"
-    }
-
-    # 5. What Windows really got back: free memory now minus free memory before. Shared memory and apps that
-    #    restart straight away no longer inflate the number.
-    Start-Sleep -Milliseconds 800
-    $bytesFreed = [math]::Max([long]0, [TaskbarDetector]::AvailablePhysicalMemory() - $availableBefore)
-
-    @{ Killed = $killedCount; Failed = $survivors.Count; Bytes = $bytesFreed }
+    param($EnginePath, $Listed, $UserKeep, $UserKeepServices, $IsAdmin, $WhatIf, $Released, $ReleasedServices, $HotDang)
+    . $EnginePath
+    # Purge checks everything again at this moment: the list on screen may be minutes old
+    Invoke-DeepPurge -Listed $Listed -RefreshApps:(-not $HotDang) -UserKeep $UserKeep -UserKeepServices $UserKeepServices -IsAdmin $IsAdmin -WhatIf $WhatIf -Released $Released -ReleasedServices $ReleasedServices -HotDang:([bool]$HotDang)
 }
 
 $KillWork = {
-    param($Name, $ProtectedPids, $IncludeProtected, $WhatIf)
-    $protected = [System.Collections.Generic.HashSet[int]]::new()
-    # Ending an app from the Protected tab is an explicit choice, so only background rows respect protection.
-    # The list on screen may be old, so look at the screen again now: a row's app that has opened a window since
-    # the scan is kept.
-    if (-not $IncludeProtected) {
-        foreach ($id in @($ProtectedPids)) { [void]$protected.Add([int]$id) }
-        foreach ($id in [TaskbarDetector]::GetProtectedPids([TaskbarDetector]::GetTaskbarWindows())) { [void]$protected.Add([int]$id) }
-    }
-    $victims = @(Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { -not $protected.Contains($_.Id) })
-    if ($WhatIf) {
-        return @{ Name = $Name; Killed = $victims.Count; Failed = 0 }
-    }
-    if ($victims.Count -eq 0) { return @{ Name = $Name; Killed = 0; Failed = 0 } }
+    param($EnginePath, $Item, $Force, $UserKeep, $UserKeepServices, $IsAdmin, $WhatIf, $Released, $ReleasedServices, $HotDang)
+    . $EnginePath
+    Invoke-EndItem -Item $Item -Force:([bool]$Force) -UserKeep $UserKeep -UserKeepServices $UserKeepServices -IsAdmin $IsAdmin -WhatIf $WhatIf -Released $Released -ReleasedServices $ReleasedServices -HotDang:([bool]$HotDang)
+}
 
-    # Ask each instance to close first (it can save), force-end after 2 seconds, like Task Manager's End task
-    $ids = [int[]]@($victims | ForEach-Object { $_.Id })
-    $survivors = @([TaskbarDetector]::Terminate($ids, 2000))
+# Starts again the services set to start automatically that Hot Dang and Bodyguard stopped (when Bodyguard is turned
+# off), so Windows is back to normal without a restart
+$RestartWork = {
+    param($Names)
+    $started = 0
+    foreach ($n in @($Names)) {
+        try {
+            $sc = [System.ServiceProcess.ServiceController]::new($n)
+            if ($sc.Status -eq 'Stopped' -and $sc.StartType -eq 'Automatic') { $sc.Start(); $started++ }
+        } catch {}
+    }
+    $started
+}
 
-    @{ Name = $Name; Killed = $ids.Count - $survivors.Count; Failed = $survivors.Count }
+# Bodyguard runs in its own runspace for as long as it is on
+$BodyguardWork = {
+    param($EnginePath, $State, $ConfigFile, $IsAdmin, $WhatIf, $StoppedByHotDang)
+    . $EnginePath
+    Invoke-Bodyguard -State $State -ConfigFile $ConfigFile -IsAdmin $IsAdmin -WhatIf $WhatIf -StoppedByHotDang @($StoppedByHotDang | Where-Object { $_ })
 }
 
 $script:Pool = [runspacefactory]::CreateRunspacePool(1, 3)
@@ -615,7 +118,12 @@ function Invoke-Async([scriptblock]$Work, [hashtable]$Arguments, [scriptblock]$D
         if (-not $j.Handle.IsCompleted) { return }
         $s.Stop()
         $result = $null
-        try { $result = @($j.PS.EndInvoke($j.Handle))[0] } catch {}
+        try { $result = @($j.PS.EndInvoke($j.Handle))[0] }
+        catch {
+            $err = $_.Exception
+            while ($err.InnerException) { $err = $err.InnerException }
+            $script:LastAsyncError = $err.Message
+        }
         try { $j.PS.Dispose() } catch {}
         & $j.Done $result
     })
@@ -634,7 +142,7 @@ $Palettes = @{
         Tooltip = '#F21C1D22'; RedSoft = '#33FF4245'
         Red = '#FF4245'; Orange = '#FF9230'; Yellow = '#FFD600'; Green = '#30D158'; Mint = '#00DAC3'; Teal = '#00D2E0'
         Cyan = '#3CD3FE'; Blue = '#0091FF'; Indigo = '#6D7CFF'; Purple = '#DB34F2'; Pink = '#FF375F'; Gray = '#98989D'
-        PurgeTint = '#D9FF375F'; PurgeIdleTint = '#1AFFFFFF'; ThumbTint = '#42FFFFFF'
+        PurgeTint = '#D9FF375F'; ThumbTint = '#42FFFFFF'; HotDangTint = '#D9FF9230'; GuardTint = '#D930D158'
         BodyTint = '#7A15161B'; Sheen = '#14FFFFFF'; InnerRim = '#0FFFFFFF'; RimHi = '#8CFFFFFF'; RimMid = '#14FFFFFF'; RimLo = '#40FFFFFF'; HudTint = '#B31E1F24'
         ChromeFace = 0.05; ChromeStroke = 0.16; ChromeShadow = 0.18; ThumbShadow = 0.25; HudFace = 0.06
     }
@@ -646,7 +154,7 @@ $Palettes = @{
         Tooltip = '#F7FFFFFF'; RedSoft = '#26FF383C'
         Red = '#FF383C'; Orange = '#FF8D28'; Yellow = '#FFCC00'; Green = '#34C759'; Mint = '#00C8B3'; Teal = '#00C3D0'
         Cyan = '#00C0E8'; Blue = '#0088FF'; Indigo = '#6155F5'; Purple = '#CB30E0'; Pink = '#FF2D55'; Gray = '#8E8E93'
-        PurgeTint = '#E6FF2D55'; PurgeIdleTint = '#99FFFFFF'; ThumbTint = '#F2FFFFFF'
+        PurgeTint = '#E6FF2D55'; ThumbTint = '#F2FFFFFF'; HotDangTint = '#E6FF8D28'; GuardTint = '#E634C759'
         BodyTint = '#8CF5F6FA'; Sheen = '#40FFFFFF'; InnerRim = '#4DFFFFFF'; RimHi = '#F2FFFFFF'; RimMid = '#40FFFFFF'; RimLo = '#99FFFFFF'; HudTint = '#D9FFFFFF'
         ChromeFace = 0.3; ChromeStroke = 0.6; ChromeShadow = 0.12; ThumbShadow = 0.16; HudFace = 0.5
     }
@@ -782,6 +290,24 @@ $xaml = @'
             </Setter>
         </Style>
 
+        <Style x:Key="TaskActionButton" TargetType="Button" BasedOn="{StaticResource ToolButton}">
+            <Setter Property="Width" Value="32"/>
+            <Setter Property="Height" Value="32"/>
+            <Setter Property="FocusVisualStyle">
+                <Setter.Value>
+                    <Style>
+                        <Setter Property="Control.Template">
+                            <Setter.Value>
+                                <ControlTemplate>
+                                    <Border Margin="1" CornerRadius="15" BorderThickness="1" BorderBrush="{DynamicResource Secondary}"/>
+                                </ControlTemplate>
+                            </Setter.Value>
+                        </Setter>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <ControlTemplate x:Key="OverlayScroll" TargetType="ScrollViewer">
             <Grid Background="Transparent">
                 <ScrollContentPresenter Margin="{TemplateBinding Padding}" CanContentScroll="{TemplateBinding CanContentScroll}"/>
@@ -906,19 +432,25 @@ $xaml = @'
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
                         <Grid Width="96" Height="96" VerticalAlignment="Top" Margin="0,0,0,6">
-                            <lg:Ring x:Name="Ring" StrokeWidth="12" TrackBrush="{DynamicResource Track}" StartColor="{DynamicResource CyanColor}" EndColor="{DynamicResource PinkColor}"/>
+                            <lg:Ring x:Name="Ring" StrokeWidth="12" TrackBrush="{DynamicResource Track}" StartColor="{DynamicResource CyanColor}" EndColor="{DynamicResource BlueColor}" HighlightColor="{DynamicResource PinkColor}"/>
                             <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
                                 <lg:NumberText x:Name="TxtPercent" Suffix="%" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="20" HorizontalAlignment="Center" Typography.NumeralAlignment="Tabular"/>
                                 <TextBlock Text="of RAM" FontSize="10" Foreground="{DynamicResource Secondary}" HorizontalAlignment="Center" Margin="0,-2,0,0"/>
                             </StackPanel>
                         </Grid>
                         <StackPanel Grid.Column="1" Margin="20,2,0,0" VerticalAlignment="Center">
-                            <TextBlock Text="Reclaimable Memory" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource Secondary}"/>
-                            <StackPanel Orientation="Horizontal">
-                                <lg:NumberText x:Name="TxtReclaimValue" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="38" Typography.NumeralAlignment="Tabular"/>
-                                <TextBlock x:Name="TxtReclaimUnit" Text="MB" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="20" Foreground="{DynamicResource Secondary}" Margin="5,0,0,7" VerticalAlignment="Bottom"/>
+                            <TextBlock Text="Memory in Use" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource Secondary}"/>
+                            <StackPanel Orientation="Horizontal" ToolTip="The same figure as Task Manager's Memory page: everything in use right now, by all apps and by Windows itself.">
+                                <lg:NumberText x:Name="TxtUsedValue" Decimals="1" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="38" Typography.NumeralAlignment="Tabular"/>
+                                <TextBlock x:Name="TxtUsedTotal" Text="GB" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="20" Foreground="{DynamicResource Secondary}" Margin="5,0,0,7" VerticalAlignment="Bottom"/>
                             </StackPanel>
-                            <WrapPanel Margin="0,6,0,0">
+                            <StackPanel Orientation="Horizontal" Margin="1,-1,0,0" ToolTip="Working sets of eligible tasks, including shared memory. Actual memory freed can be lower.">
+                                <Ellipse Width="7" Height="7" Fill="{DynamicResource Pink}" Margin="0,1,7,0" VerticalAlignment="Center"/>
+                                <lg:NumberText x:Name="TxtReclaimValue" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="14" Typography.NumeralAlignment="Tabular"/>
+                                <TextBlock x:Name="TxtReclaimUnit" Text="MB" FontFamily="{StaticResource Rounded}" FontWeight="SemiBold" FontSize="14" Margin="3,0,0,0"/>
+                                <TextBlock Text="in purge targets" FontSize="12.5" Foreground="{DynamicResource Secondary}" Margin="5,0,0,0" VerticalAlignment="Center"/>
+                            </StackPanel>
+                            <WrapPanel Margin="0,7,0,0">
                                 <Border Style="{StaticResource Chip}">
                                     <StackPanel Orientation="Horizontal">
                                         <Ellipse Width="6" Height="6" Fill="{DynamicResource Pink}" Margin="0,0,6,0" VerticalAlignment="Center"/>
@@ -960,6 +492,7 @@ $xaml = @'
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition/>
                                 <ColumnDefinition/>
+                                <ColumnDefinition/>
                             </Grid.ColumnDefinitions>
                             <Button x:Name="TabBackground" Style="{StaticResource Bare}">
                                 <StackPanel Orientation="Horizontal">
@@ -971,6 +504,12 @@ $xaml = @'
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock x:Name="TabProtectedLabel" Text="Protected" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource Secondary}"/>
                                     <TextBlock x:Name="TabProtectedCount" Text="0" FontSize="12" Foreground="{DynamicResource Secondary}" Margin="6,0,0,0" Typography.NumeralAlignment="Tabular"/>
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="TabRunning" Grid.Column="2" Style="{StaticResource Bare}" ToolTip="Every process and active service (Ctrl+3)">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock x:Name="TabRunningLabel" Text="All Running" FontSize="12" FontWeight="Medium" Foreground="{DynamicResource Secondary}"/>
+                                    <TextBlock x:Name="TabRunningCount" Text="0" FontSize="12" Foreground="{DynamicResource Secondary}" Margin="6,0,0,0" Typography.NumeralAlignment="Tabular"/>
                                 </StackPanel>
                             </Button>
                         </Grid>
@@ -995,6 +534,30 @@ $xaml = @'
                                       CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,6,0,76" Visibility="Collapsed">
                             <StackPanel x:Name="PnlProtectedApps"/>
                         </ScrollViewer>
+                        <Grid x:Name="RunningView" Visibility="Collapsed">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                            <Grid Margin="12,9,12,5">
+                                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <Border Background="{DynamicResource Fill}" CornerRadius="9" Padding="9,5">
+                                    <Grid>
+                                        <TextBlock x:Name="SearchHint" Text="Search apps, PID, user or service" FontSize="12" Foreground="{DynamicResource Secondary}" IsHitTestVisible="False"/>
+                                        <TextBox x:Name="TaskSearch" Background="Transparent" BorderThickness="0" Padding="0" FontSize="12"
+                                                 Foreground="{DynamicResource Label}" CaretBrush="{DynamicResource Label}" AutomationProperties.Name="Search running tasks"
+                                                 ToolTip="Filter these rows only (Ctrl+F). Purge always uses the full target list."/>
+                                    </Grid>
+                                </Border>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" Margin="8,0,0,0">
+                                    <Button x:Name="SortMemory" Style="{StaticResource Bare}" Content="RAM" FontSize="12" Padding="6,3" ToolTip="Largest working set first"/>
+                                    <Button x:Name="SortCpu" Style="{StaticResource Bare}" Content="CPU" FontSize="12" Padding="6,3" ToolTip="Highest sampled CPU use first"/>
+                                    <Button x:Name="SortIo" Style="{StaticResource Bare}" Content="I/O" FontSize="12" Padding="6,3" ToolTip="Highest sampled read and write rate first"/>
+                                    <Button x:Name="SortName" Style="{StaticResource Bare}" Content="A-Z" FontSize="12" Padding="6,3" ToolTip="Sort by name"/>
+                                </StackPanel>
+                            </Grid>
+                            <ScrollViewer x:Name="ScrollRunning" Grid.Row="1" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto"
+                                          HorizontalScrollBarVisibility="Disabled" CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,0,0,76">
+                                <StackPanel x:Name="PnlRunning"/>
+                            </ScrollViewer>
+                        </Grid>
                         <StackPanel x:Name="EmptyState" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,64" Visibility="Collapsed">
                             <Grid Width="52" Height="52" HorizontalAlignment="Center">
                                 <Ellipse x:Name="EmptyBadge" Fill="{DynamicResource Green}"/>
@@ -1012,7 +575,8 @@ $xaml = @'
         </Grid>
 
         <!-- Floating prominent action: tinted Liquid Glass refracting the list scrolling beneath it -->
-        <lg:GlassSurface x:Name="PurgeBar" SourceName="SceneContainer" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,24"
+        <StackPanel x:Name="ActionBar" Orientation="Horizontal" VerticalAlignment="Bottom" HorizontalAlignment="Center" Margin="0,0,0,24">
+        <lg:GlassSurface x:Name="PurgeBar" SourceName="SceneContainer"
                          Height="48" CornerRadius="-1" BlurRadius="6" Refraction="14" Bezel="20" Profile="5" OuterRefraction="3" OuterBand="5"
                          Dispersion="0.07" Saturation="1.4" TintColor="{DynamicResource PurgeTintColor}" Face="0" Glint="1" GlintBand="2.5" Stroke="0.22"
                          Interactive="True" ShadowOpacity="0.38" ShadowBlur="26" ShadowDepth="8">
@@ -1024,10 +588,28 @@ $xaml = @'
                             <lg:Ring.RenderTransform><RotateTransform x:Name="PurgeSpin"/></lg:Ring.RenderTransform>
                         </lg:Ring>
                     </Grid>
-                    <TextBlock x:Name="TxtPurge" Text="Purge Background Processes" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource OnTint}" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="TxtPurge" Text="Scan and Purge" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource OnTint}" VerticalAlignment="Center"/>
                 </StackPanel>
             </Button>
         </lg:GlassSurface>
+
+        <!-- Hot Dang: aggressive lockdown, then Bodyguard keeps watching until it is clicked again -->
+        <lg:GlassSurface x:Name="HotDangBar" SourceName="SceneContainer" Margin="10,0,0,0"
+                         Height="48" CornerRadius="-1" BlurRadius="6" Refraction="14" Bezel="20" Profile="5" OuterRefraction="3" OuterBand="5"
+                         Dispersion="0.07" Saturation="1.4" TintColor="{DynamicResource HotDangTintColor}" Face="0" Glint="1" GlintBand="2.5" Stroke="0.22"
+                         Interactive="True" ShadowOpacity="0.38" ShadowBlur="26" ShadowDepth="8">
+            <Button x:Name="BtnHotDang" Style="{StaticResource Bare}" Padding="18,0,22,0"
+                    ToolTip="Hot Dang: close everything except open apps, apps you keep and what Windows needs. Then Bodyguard keeps it that way.">
+                <StackPanel Orientation="Horizontal">
+                    <Grid Width="18" Height="18" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <Path x:Name="IcoHotDang" Data="M10,1.5 C11,5 15.5,7 15.5,12 C15.5,15.6 13,18.5 10,18.5 C7,18.5 4.5,15.6 4.5,12.3 C4.5,9.6 6,8 7.2,6.6 C7.4,8.6 8.3,9.8 9.4,10.2 C8.8,7 9.2,4 10,1.5 Z"
+                              Fill="{DynamicResource OnTint}" Stretch="Uniform"/>
+                    </Grid>
+                    <TextBlock x:Name="TxtHotDang" Text="Hot Dang" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource OnTint}" VerticalAlignment="Center"/>
+                </StackPanel>
+            </Button>
+        </lg:GlassSurface>
+        </StackPanel>
 
         <!-- Notification HUD -->
         <lg:GlassSurface x:Name="Hud" SourceName="SceneContainer" VerticalAlignment="Top" HorizontalAlignment="Center" Margin="0,8,0,0"
@@ -1060,11 +642,13 @@ $window = [System.Windows.Markup.XamlReader]::Load($reader)
 $ui = @{}
 foreach ($name in @(
         'Root', 'RootScale', 'SceneContainer', 'Body', 'TitleBar', 'Traffic', 'BtnClose', 'BtnMinimize', 'BtnZoom', 'GlyphClose', 'GlyphMin',
-        'AppIcon', 'TxtSubtitle', 'Tools', 'BtnRescan', 'RescanSpin', 'BtnConfig', 'IcoGear', 'Ring', 'TxtPercent', 'TxtReclaimValue', 'TxtReclaimUnit',
+        'AppIcon', 'TxtSubtitle', 'Tools', 'BtnRescan', 'RescanSpin', 'BtnConfig', 'IcoGear', 'Ring', 'TxtPercent', 'TxtUsedValue', 'TxtUsedTotal', 'TxtReclaimValue', 'TxtReclaimUnit',
         'ChipTargets', 'ChipProtected', 'ChipAdmin', 'ChipAdminIcon', 'ChipAdminText', 'ChipSimulation', 'SegTrack', 'SegThumb',
         'TabBackground', 'TabBackgroundLabel', 'TabBackgroundCount', 'TabProtected', 'TabProtectedLabel', 'TabProtectedCount',
+        'TabRunning', 'TabRunningLabel', 'TabRunningCount', 'RunningView', 'TaskSearch', 'SearchHint', 'ScrollRunning', 'PnlRunning',
+        'SortMemory', 'SortCpu', 'SortIo', 'SortName',
         'ScrollTargets', 'PnlTargetApps', 'ScrollProtected', 'PnlProtectedApps', 'EmptyState', 'EmptyBadge', 'EmptyGlyph', 'EmptyTitle', 'EmptyBody',
-        'PurgeBar', 'BtnPurge', 'IcoPurge', 'PurgeSpinner', 'PurgeSpin', 'TxtPurge', 'Hud', 'HudBadge', 'HudGlyph', 'HudTitle', 'HudBody')) {
+        'PurgeBar', 'BtnPurge', 'IcoPurge', 'PurgeSpinner', 'PurgeSpin', 'TxtPurge', 'HotDangBar', 'BtnHotDang', 'IcoHotDang', 'TxtHotDang', 'Hud', 'HudBadge', 'HudGlyph', 'HudTitle', 'HudBody')) {
     $ui[$name] = $window.FindName($name)
 }
 
@@ -1073,6 +657,10 @@ $Glyphs = @{
     Alert  = 'M10,4.2 L10,11.6 M10,15.4 L10,15.5'
     Info   = 'M10,8.8 L10,15.2 M10,4.9 L10,5'
     Shield = 'M10,2.2 L16.2,4.6 L16.2,9.4 C16.2,13.2 13.6,16 10,17.6 C6.4,16 3.8,13.2 3.8,9.4 L3.8,4.6 Z'
+    EndTask = [System.Windows.Media.Geometry]::Parse('M4,4 L12,12 M12,4 L4,12')
+    StopService = [System.Windows.Media.Geometry]::Parse('M4.5,3 L11.5,3 Q13,3 13,4.5 L13,11.5 Q13,13 11.5,13 L4.5,13 Q3,13 3,11.5 L3,4.5 Q3,3 4.5,3 Z')
+    LockedTask = [System.Windows.Media.Geometry]::Parse('M5,7 L5,5 A3,3 0 0 1 11,5 L11,7 M4.5,7 L11.5,7 Q13,7 13,8.5 L13,12.5 Q13,14 11.5,14 L4.5,14 Q3,14 3,12.5 L3,8.5 Q3,7 4.5,7 Z M8,10 L8,11.5')
+    AdminRequired = [System.Windows.Media.Geometry]::Parse('M8,2 L13.5,4 L13.5,8 Q13.5,11.5 8,14.5 Q2.5,11.5 2.5,8 L2.5,4 Z M5.8,8.3 L8,6.1 L10.2,8.3 M8,6.1 L8,10.9')
 }
 
 function Set-Theme([string]$name) {
@@ -1130,11 +718,20 @@ $ui.EmptyGlyph.Data = [System.Windows.Media.Geometry]::Parse($Glyphs.Check)
 if ($isAdmin) {
     $ui.ChipAdminText.Text = 'Administrator'
     $ui.ChipAdminIcon.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Green')
-    $ui.ChipAdmin.ToolTip = 'Background services will be stopped too'
+    $ui.ChipAdmin.ToolTip = 'Running as administrator. Windows protections still apply.'
 } else {
-    $ui.ChipAdminText.Text = 'Standard User'
+    $ui.ChipAdminText.Text = 'Run as admin'
+    $ui.ChipAdmin.Cursor = 'Hand'
+    $ui.ChipAdmin.Add_MouseLeftButtonUp({
+        param($sender, $eventArgs)
+        $eventArgs.Handled = $true
+        if ($script:Busy -or $script:Ending -or $script:HotDangChecking -or $script:Guard) {
+            Show-Hud 'Finish the current action first' 'Turn off Bodyguard before switching to administrator.' 'info'
+        } elseif (Start-AdminDashboard) { Close-Animated }
+        else { Show-Hud 'Running as standard user' 'Administrator permission was not granted.' 'info' }
+    })
     $ui.ChipAdminIcon.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Orange')
-    $ui.ChipAdmin.ToolTip = 'Relaunch as administrator to also stop background services'
+    $ui.ChipAdmin.ToolTip = 'Standard user. Click to request administrator access through Windows.'
 }
 if ($SimulateOnly) { $ui.ChipSimulation.Visibility = 'Visible' }
 
@@ -1209,8 +806,66 @@ function New-Monogram([string]$name) {
     return $tile
 }
 
+# Only rows Test-UserEndable (PurgeEngine.ps1) allows get an End button: background items, the app itself when it is
+# open on screen, and apps you kept. Windows, drivers, security, audio, input and the like never get one.
+
+function New-SectionHeader([string]$Title, [int]$Count, [bool]$First) {
+    $header = [System.Windows.Controls.TextBlock]::new()
+    $header.Text = "$($Title.ToUpperInvariant())  $Dot  $Count"
+    $header.FontSize = 10.5
+    $header.FontWeight = [System.Windows.FontWeights]::SemiBold
+    $header.Margin = [System.Windows.Thickness]::new(18, $(if ($First) { 4 } else { 14 }), 12, 4)
+    $header.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
+    return $header
+}
+
+# The real program (or service) name, as Task Manager shows it: "ChatGPT.exe x14", "WSearch service"
+function Get-NameTag($Item) {
+    if ($Item.Kind -eq 'service') { return "$($Item.Name) service" }
+    $tag = if ($Item.Name -in 'System','Idle','Registry','Memory Compression','Secure System') { $Item.Name } else { "$($Item.Name).exe" }
+    if ([int]$Item.Count -gt 1) { $tag += " $([char]0x00D7)$($Item.Count)" }
+    $tag
+}
+# True when the title already says the program name (so it isn't repeated)
+function Test-TitleShowsName($Item) {
+    $a = ([string]$Item.Title -replace '[^A-Za-z0-9]', '').ToLowerInvariant()
+    $b = ([string]$Item.Name -replace '[^A-Za-z0-9]', '').ToLowerInvariant()
+    $b -and $a.Contains($b)
+}
+# Where an item lives, for the All Running tab: "Background" or the Protected section it is in
+function Get-WhereText($Item) {
+    $section = if ($script:Sections -and $script:Sections.Contains($Item.Section)) { $script:Sections[$Item.Section].Title } else { [string]$Item.Section }
+    if ($Item.Closable) { "Background: $section" }
+    elseif (@('window', 'kept', 'terminal') -contains $Item.Protection) { "Protected: $section" }
+    else { "Background, Purge skips it: $section" }
+}
+
 function New-AppRow {
-    param([string]$Title, [string]$Subtitle, [string]$Trailing, [string]$Path, [string]$KillName, [bool]$Protected, [bool]$Last, [int]$Index, [bool]$Kept = $false)
+    param($Item, [bool]$Last, [int]$Index, [bool]$ShowWhere = $false)
+
+    $Title = [string]$Item.Title
+    $closable = [bool]$Item.Closable
+    $protection = [string]$Item.Protection
+    $canEnd = Test-UserEndable $Item
+    $countText = if ($Item.Kind -eq 'service') { 'Service' } elseif ($Item.Count -eq 1) { '1 process' } else { "$($Item.Count) processes" }
+    $nameTag = Get-NameTag $Item
+    $pidText = if ($Item.Pids.Count -gt 0) { "PID $($Item.Pids -join ', ')" } else { 'No PID' }
+    $Subtitle = if ($ShowWhere) {
+                    $summary = if ($Item.Kind -eq 'service') { $Item.State }
+                        elseif ($Item.CpuPercent -ge 0) { '{0:N1}% CPU' -f $Item.CpuPercent } else { 'Details limited' }
+                    if ($Item.Kind -eq 'process' -and $script:RunningSort -eq 'Io' -and $Item.IoPerSecond -ge 0) {
+                        $summary = "$(Format-Bytes $Item.IoPerSecond)/s"
+                    }
+                    "$pidText $Dot $summary $Dot $nameTag"
+                }
+                elseif (-not (Test-TitleShowsName $Item)) {
+                    if ($closable -and $Item.NeedsAdmin) { "$nameTag $Dot Needs administrator $Dot $($Item.Reason)" }
+                    elseif ($closable) { "$nameTag $Dot $($Item.Reason)" }
+                    else { "$nameTag $Dot $($Item.Reason)" }
+                }
+                elseif ($closable -and $Item.NeedsAdmin) { "Needs administrator $Dot $($Item.Reason)" }
+                elseif ($closable) { "$countText $Dot $($Item.Reason)" }
+                else { "$($Item.Reason) $Dot $countText" }
 
     $row = [System.Windows.Controls.Grid]::new()
     $row.Height = 46
@@ -1237,7 +892,7 @@ function New-AppRow {
     $iconHost.VerticalAlignment = 'Center'
     [void]$iconHost.Children.Add((New-Monogram $Title))
     [void]$grid.Children.Add($iconHost)
-    if ($Path) { $script:IconQueue.Enqueue(@{ Path = $Path; Host = $iconHost }) }
+    if ($Item.Path) { $script:IconQueue.Enqueue(@{ Path = [string]$Item.Path; Host = $iconHost }) }
 
     $texts = [System.Windows.Controls.StackPanel]::new()
     $texts.Margin = [System.Windows.Thickness]::new(12, 0, 10, 0)
@@ -1257,52 +912,81 @@ function New-AppRow {
     [void]$texts.Children.Add($subText)
     [System.Windows.Controls.Grid]::SetColumn($texts, 1)
     [void]$grid.Children.Add($texts)
+    if ($closable -and $Item.NeedsAdmin) { $texts.Opacity = 0.6 }
 
-    if ($Protected) {
+    # Trailing: memory for everything, plus a shield on protected rows (green = open on screen, blue = kept by you,
+    # gray = Windows or hardware needs it)
+    $trail = [System.Windows.Controls.StackPanel]::new()
+    $trail.Orientation = 'Horizontal'
+    $trail.VerticalAlignment = 'Center'
+    $bytesText = [System.Windows.Controls.TextBlock]::new()
+    $bytesText.Text = if ([long]$Item.Bytes -gt 0) { Format-Bytes $Item.Bytes } else { '' }
+    $bytesText.FontSize = 12
+    $bytesText.FontWeight = [System.Windows.FontWeights]::Medium
+    $bytesText.VerticalAlignment = 'Center'
+    [System.Windows.Documents.Typography]::SetNumeralAlignment($bytesText, 'Tabular')
+    $bytesText.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
+    [void]$trail.Children.Add($bytesText)
+    if (-not $closable) {
         $shield = [System.Windows.Shapes.Path]::new()
         $shield.Data = [System.Windows.Media.Geometry]::Parse($Glyphs.Shield)
         $shield.Width = 12
         $shield.Height = 14
         $shield.Stretch = 'Uniform'
+        $shield.Margin = [System.Windows.Thickness]::new(8, 0, 0, 0)
         $shield.VerticalAlignment = 'Center'
-        $shield.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, $(if ($Kept) { 'Blue' } else { 'Green' }))
-        $shield.ToolTip = if ($Kept) { 'Always kept: you chose to never close it' } else { 'Protected: visible on screen or taskbar' }
-        $trail = $shield
-    } else {
-        $trail = [System.Windows.Controls.TextBlock]::new()
-        $trail.Text = $Trailing
-        $trail.FontSize = 12
-        $trail.FontWeight = [System.Windows.FontWeights]::Medium
-        $trail.VerticalAlignment = 'Center'
-        [System.Windows.Documents.Typography]::SetNumeralAlignment($trail, 'Tabular')
-        $trail.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
+        $shieldColor = switch ($protection) { 'kept' { 'Blue' } 'window' { 'Green' } 'terminal' { 'Green' } default { 'Gray' } }
+        $shield.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, $shieldColor)
+        $shield.ToolTip = "Protected: $($Item.Reason)"
+        [void]$trail.Children.Add($shield)
     }
     [System.Windows.Controls.Grid]::SetColumn($trail, 2)
     [void]$grid.Children.Add($trail)
 
-    # End button: red glyph on a neutral platter, revealed on hover (destructive = red label, not red fill)
-    $end = [System.Windows.Controls.Border]::new()
-    $end.Width = 22
-    $end.Height = 22
-    $end.CornerRadius = [System.Windows.CornerRadius]::new(11)
-    $end.Margin = [System.Windows.Thickness]::new(10, 0, 0, 0)
+    $end = [System.Windows.Controls.Button]::new()
+    $end.Style = $window.Resources['TaskActionButton']
+    $end.Margin = [System.Windows.Thickness]::new(6, 0, 0, 0)
     $end.VerticalAlignment = 'Center'
-    $end.Opacity = 0
-    $end.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Fill')
-    $end.ToolTip = "End $Title"
-    $xmark = [System.Windows.Shapes.Path]::new()
-    $xmark.Data = [System.Windows.Media.Geometry]::Parse('M0,0 L7,7 M7,0 L0,7')
-    $xmark.StrokeThickness = 1.6
-    $xmark.StrokeStartLineCap = 'Round'
-    $xmark.StrokeEndLineCap = 'Round'
-    $xmark.HorizontalAlignment = 'Center'
-    $xmark.VerticalAlignment = 'Center'
-    $xmark.SetResourceReference([System.Windows.Shapes.Shape]::StrokeProperty, 'Red')
-    $end.Child = $xmark
-    $end.Tag = @{ Name = $KillName; Protected = $Protected }
-    $end.Add_MouseEnter({ param($s, $e) $s.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'RedSoft') })
-    $end.Add_MouseLeave({ param($s, $e) $s.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Fill') })
-    $end.Add_MouseLeftButtonUp({ param($s, $e) $e.Handled = $true; Kill-SpecificProcess $s.Tag.Name $s.Tag.Protected })
+    if ($canEnd) {
+        $isService = $Item.Kind -eq 'service'
+        $glyph = if ($isService) { $Glyphs.StopService } else { $Glyphs.EndTask }
+        $action = if ($isService) { 'Stop' } else { 'End task' }
+        $color = if ($closable) { 'Red' } else { 'Secondary' }
+        $end.Cursor = 'Hand'
+        $status = if ($closable) { 'Eligible for Purge' } else { "Manual only. $($Item.Reason)" }
+        $end.ToolTip = "$action $Title ($pidText)`n$status"
+        $end.Tag = $Item
+        $end.Add_Click({ param($s, $e) $e.Handled = $true; Kill-SpecificProcess $s.Tag })
+    } else {
+        $end.IsEnabled = $false
+        $end.Focusable = $false
+        [System.Windows.Controls.ToolTipService]::SetShowOnDisabled($end, $true)
+        if ($Item.NeedsAdmin) {
+            $glyph = $Glyphs.AdminRequired
+            $action = 'Administrator required'
+            $color = 'Orange'
+            $end.ToolTip = 'Use Run as admin above to rescan with administrator rights.'
+        } else {
+            $glyph = $Glyphs.LockedTask
+            $action = 'Locked'
+            $color = 'Secondary'
+            $end.ToolTip = if ($Item.Block) { $Item.Block } else { $Item.Reason }
+        }
+    }
+    [System.Windows.Automation.AutomationProperties]::SetName($end, "$action $Title ($pidText)")
+    [System.Windows.Automation.AutomationProperties]::SetHelpText($end, [string]$end.ToolTip)
+    $icon = [System.Windows.Shapes.Path]::new()
+    $icon.Data = $glyph
+    $icon.Width = 14
+    $icon.Height = 14
+    $icon.Stretch = 'Uniform'
+    $icon.StrokeThickness = 1.5
+    $icon.StrokeStartLineCap = 'Round'
+    $icon.StrokeEndLineCap = 'Round'
+    $icon.StrokeLineJoin = 'Round'
+    $icon.IsHitTestVisible = $false
+    $icon.SetResourceReference([System.Windows.Shapes.Shape]::StrokeProperty, $color)
+    $end.Content = $icon
     [System.Windows.Controls.Grid]::SetColumn($end, 3)
     [void]$grid.Children.Add($end)
     [void]$row.Children.Add($grid)
@@ -1316,12 +1000,38 @@ function New-AppRow {
         [void]$row.Children.Add($separator)
     }
 
-    $row.Tag = @{ Hover = $hover; End = $end; Name = $KillName; Title = $Title; Protected = $Protected; Kept = $Kept }
-    # Double-click moves a background app to Protected (always kept), or an always-kept app back to Background
-    $row.ToolTip = if (-not $Protected) { 'Double-click to always keep it (moves it to Protected)' } elseif ($Kept) { 'Double-click to stop keeping it (moves it back to Background)' } else { $null }
-    $row.Add_MouseLeftButtonDown({ param($s, $e) if ($e.ClickCount -eq 2) { $e.Handled = $true; Switch-KeptApp $s.Tag } })
-    $row.Add_MouseEnter({ param($s, $e) Fade $s.Tag.Hover 1 110; Fade $s.Tag.End 1 140 })
-    $row.Add_MouseLeave({ param($s, $e) Fade $s.Tag.Hover 0 220; Fade $s.Tag.End 0 200 })
+    $row.Tag = @{ Hover = $hover; Item = $Item }
+    # Details on hover, plus what a double-click does
+    $details = [System.Collections.Generic.List[string]]::new()
+    $details.Add("$Title  $Dot  $pidText")
+    if ($ShowWhere) {
+        $owner = if ($Item.Owner) { $Item.Owner } else { 'Unavailable' }
+        $details.Add("Owner: $owner  $Dot  Session: $($Item.SessionId)")
+        if ($Item.Kind -eq 'process') {
+            if ($Item.ParentIds[0]) { $details.Add("Parent: $($Item.Parents[0]) (PID $($Item.ParentIds[0]))") }
+            if ($Item.Company) { $details.Add("Company: $($Item.Company)") }
+            if ($Item.Starts[0] -gt 0) { $details.Add("Started: $([datetime]::FromFileTime($Item.Starts[0]).ToString('g'))") }
+            if ($Item.CpuPercent -ge 0) { $details.Add(('Sampled CPU: {0:N1}%' -f $Item.CpuPercent)) }
+            if ($Item.IoPerSecond -ge 0) { $details.Add("Read + write: $(Format-Bytes $Item.IoPerSecond)/s") }
+            if ($Item.Services -and $Item.Services[0]) { $details.Add("Hosts: $($Item.Services -join ', ')") }
+        }
+    }
+    if ($Item.Kind -eq 'service') { $details.Add("Service: $($Item.Name)$(if ($Item.HostName) { " (in $($Item.HostName))" })") }
+    elseif ($Item.Name -ne $Title) { $details.Add("Process: $($Item.Name)") }
+    $details.Add($(if ($Item.NeedsAdmin -and $closable) { "Skipped until elevated: $($Item.Reason)" } elseif ($closable) { "Purge closes it: $($Item.Reason)" } else { "Kept: $($Item.Reason)" }))
+    $details.Add("$(Get-WhereText $Item) $Dot $countText")
+    if ($Item.Path) { $details.Add([string]$Item.Path) }
+    $details.Add($(if ($ShowWhere) { 'Keep and release rules are edited on Background and Protected.' }
+                   elseif ($Item.Category -eq 'released') { 'Double-click to protect it again' }
+                   elseif ($closable) { 'Double-click to always keep it' }
+                   elseif ($protection -eq 'kept') { 'Double-click to stop keeping it' }
+                   elseif ($Item.Releasable) { 'Purge skips it. Double-click to release it (Purge and Hot Dang will then close it)' }
+                   elseif ($Item.Block) { "Can't be released: $($Item.Block)" }
+                   else { 'Purge skips it' }))
+    $row.ToolTip = $details -join "`n"
+    if (-not $ShowWhere) { $row.Add_MouseLeftButtonDown({ param($s, $e) if ($e.ClickCount -eq 2) { $e.Handled = $true; Switch-KeptApp $s.Tag.Item } }) }
+    $row.Add_MouseEnter({ param($s, $e) Fade $s.Tag.Hover 1 110 })
+    $row.Add_MouseLeave({ param($s, $e) Fade $s.Tag.Hover 0 220 })
 
     if ($Index -ge 0) { Start-AppearAnimation $row ([Math]::Min($Index, 14) * 24) }
     return $row
@@ -1376,11 +1086,19 @@ $hudTransform.Children.Add($hudShift)
 $ui.Hud.RenderTransform = $hudTransform
 $ui.Hud.RenderTransformOrigin = [System.Windows.Point]::new(0.5, 0.5)
 
+$script:TabOrder = @('Background', 'Protected', 'Running')
+function Get-TabParts([string]$tab) {
+    switch ($tab) {
+        'Running'   { @{ Label = $ui.TabRunningLabel; Scroll = $ui.RunningView } }
+        'Protected' { @{ Label = $ui.TabProtectedLabel; Scroll = $ui.ScrollProtected } }
+        default     { @{ Label = $ui.TabBackgroundLabel; Scroll = $ui.ScrollTargets } }
+    }
+}
 function Update-ThumbGeometry {
-    $half = [Math]::Max(0.0, $ui.SegTrack.ActualWidth / 2.0)
-    $ui.SegThumb.Width = $half
+    $tabWidth = [Math]::Max(0.0, $ui.SegTrack.ActualWidth / $script:TabOrder.Count)
+    $ui.SegThumb.Width = $tabWidth
     $thumbShift.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null)
-    $thumbShift.X = if ($script:ActiveTab -eq 'Protected') { $half } else { 0 }
+    $thumbShift.X = $tabWidth * [Math]::Max(0, [array]::IndexOf($script:TabOrder, $script:ActiveTab))
 }
 
 function Update-EmptyState {
@@ -1408,8 +1126,9 @@ function Update-EmptyState {
 function Select-Tab([string]$tab, [bool]$animate = $true) {
     if ($tab -eq $script:ActiveTab -and $animate) { return }
     $script:ActiveTab = $tab
-    $half = [Math]::Max(0.0, $ui.SegTrack.ActualWidth / 2.0)
-    $target = if ($tab -eq 'Protected') { $half } else { 0 }
+    if ($tab -eq 'Running' -and $script:RunningDirty) { Update-RunningView }
+    $tabWidth = [Math]::Max(0.0, $ui.SegTrack.ActualWidth / $script:TabOrder.Count)
+    $target = $tabWidth * [Math]::Max(0, [array]::IndexOf($script:TabOrder, $tab))
     if ($animate) {
         [LiquidGlass.Motion]::Spring($thumbShift, [System.Windows.Media.TranslateTransform]::XProperty, $target, 420, 0.28)
         foreach ($axis in @(@([System.Windows.Media.ScaleTransform]::ScaleXProperty, 1.16), @([System.Windows.Media.ScaleTransform]::ScaleYProperty, 1.1))) {
@@ -1426,23 +1145,80 @@ function Select-Tab([string]$tab, [bool]$animate = $true) {
         $thumbShift.X = $target
     }
 
-    $selectedLabel = if ($tab -eq 'Background') { $ui.TabBackgroundLabel } else { $ui.TabProtectedLabel }
-    $otherLabel = if ($tab -eq 'Background') { $ui.TabProtectedLabel } else { $ui.TabBackgroundLabel }
-    $selectedLabel.FontWeight = [System.Windows.FontWeights]::SemiBold
-    $selectedLabel.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Label')
-    $otherLabel.FontWeight = [System.Windows.FontWeights]::Medium
-    $otherLabel.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
-
-    $show = if ($tab -eq 'Background') { $ui.ScrollTargets } else { $ui.ScrollProtected }
-    $hide = if ($tab -eq 'Background') { $ui.ScrollProtected } else { $ui.ScrollTargets }
-    $hide.Visibility = 'Collapsed'
+    foreach ($name in $script:TabOrder) {
+        $parts = Get-TabParts $name
+        if ($name -eq $tab) {
+            $parts.Label.FontWeight = [System.Windows.FontWeights]::SemiBold
+            $parts.Label.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Label')
+        } else {
+            $parts.Label.FontWeight = [System.Windows.FontWeights]::Medium
+            $parts.Label.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
+            $parts.Scroll.Visibility = 'Collapsed'
+        }
+    }
+    $show = (Get-TabParts $tab).Scroll
     $show.Visibility = 'Visible'
     if ($animate) { $show.Opacity = 0; Fade $show 1 200 }
     Update-EmptyState
 }
 
+# Defer creation of the heavier glass rows until they are close to the visible area.
+$script:RunningSort = 'Memory'
+$script:RunningItems = @()
+$script:Filtered = @()
+function Add-RunningBatch {
+    $panel = $ui.PnlRunning
+    $endIndex = [Math]::Min($panel.Children.Count + 32, $script:Filtered.Count)
+    for ($i = $panel.Children.Count; $i -lt $endIndex; $i++) {
+        $row = New-AppRow -Item $script:Filtered[$i] -Last ($i -eq $script:Filtered.Count - 1) -Index -1 -ShowWhere $true
+        [void]$panel.Children.Add($row)
+    }
+    if ($script:IconQueue.Count) { $script:IconTimer.Start() }
+}
+
+function Update-RunningView {
+    $script:RunningDirty = $false
+    $query = $ui.TaskSearch.Text.Trim()
+    $ui.SearchHint.Visibility = if ($query) { 'Collapsed' } else { 'Visible' }
+    $rows = $script:RunningItems
+    if ($query) {
+        $rows = @(foreach ($it in $rows) {
+            if ($query -match '^\d+$') {
+                if ($it.Pids -contains $query) { $it }
+            } else {
+                $search = "$($it.Name).exe $($it.Title) $($it.Path) $($it.HostName) $($it.Owner) $($it.Company) $($it.Parents) $($it.Reason) $($it.Kind)"
+                if ($search.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $it }
+            }
+        })
+    }
+    $property = @{ Memory = 'Bytes'; Cpu = 'CpuPercent'; Io = 'IoPerSecond'; Name = 'Name' }[$script:RunningSort]
+    $script:Filtered = @($rows | Sort-Object @{Expression = $property; Descending = ($script:RunningSort -ne 'Name')}, Name, OnlyPid)
+    foreach ($key in 'Memory','Cpu','Io','Name') {
+        $button = $ui["Sort$key"]
+        $button.FontWeight = if ($key -eq $script:RunningSort) { 'Bold' } else { 'Normal' }
+        $button.SetResourceReference([System.Windows.Controls.Control]::ForegroundProperty, $(if ($key -eq $script:RunningSort) { 'Label' } else { 'Secondary' }))
+    }
+    $ui.TabRunningCount.Text = "$($script:Filtered.Count)"
+    $ui.ScrollRunning.ScrollToTop()
+    $ui.PnlRunning.Children.Clear()
+    if ($script:Filtered.Count) { Add-RunningBatch }
+    elseif ($script:HasScanned) { [void]$ui.PnlRunning.Children.Add((New-SectionHeader 'No matching tasks' 0 $true)) }
+}
+
+$script:SearchTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:SearchTimer.Interval = [TimeSpan]::FromMilliseconds(180)
+$script:SearchTimer.Add_Tick({ $script:SearchTimer.Stop(); Update-RunningView })
+$ui.TaskSearch.Add_TextChanged({ $script:SearchTimer.Stop(); $script:SearchTimer.Start() })
+$ui.ScrollRunning.Add_ScrollChanged({
+    param($s, $e)
+    if ($script:ActiveTab -eq 'Running' -and $e.VerticalChange -gt 0 -and $s.ScrollableHeight - $s.VerticalOffset -lt 360) { Add-RunningBatch }
+})
+foreach ($key in 'Memory','Cpu','Io','Name') {
+    $ui["Sort$key"].Tag = $key
+    $ui["Sort$key"].Add_Click({ param($s,$e) $script:RunningSort = $s.Tag; Update-RunningView })
+}
+
 function Update-PurgeButton {
-    $count = @($script:CurrentTargetsToKill).Count
     if ($script:Busy) {
         $ui.IcoPurge.Visibility = 'Collapsed'
         $ui.PurgeSpinner.Visibility = 'Visible'
@@ -1454,20 +1230,9 @@ function Update-PurgeButton {
     Stop-Spin $ui.PurgeSpin
     $ui.PurgeSpinner.Visibility = 'Collapsed'
     $ui.IcoPurge.Visibility = 'Visible'
-    if ($count -gt 0 -or -not $script:HasScanned) {
-        $noun = if ($count -eq 1) { 'Process' } else { 'Processes' }
-        $ui.TxtPurge.Text = if ($script:HasScanned) { "Purge $count Background $noun" } else { 'Purge Background Processes' }
-        $ui.PurgeBar.SetResourceReference([LiquidGlass.GlassSurface]::TintColorProperty, 'PurgeTintColor')
-        $ui.TxtPurge.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'OnTint')
-        $ui.IcoPurge.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'OnTint')
-        $ui.PurgeBar.Interactive = $true
-    } else {
-        $ui.TxtPurge.Text = 'Nothing to Purge'
-        $ui.PurgeBar.SetResourceReference([LiquidGlass.GlassSurface]::TintColorProperty, 'PurgeIdleTintColor')
-        $ui.TxtPurge.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
-        $ui.IcoPurge.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Secondary')
-        $ui.PurgeBar.Interactive = $false
-    }
+    $ui.TxtPurge.Text = 'Scan and Purge'
+    $ui.BtnPurge.ToolTip = 'Check all background apps again, including apps recently closed to the tray.'
+    $ui.PurgeBar.Interactive = $true
 }
 
 function Update-Hero([double]$bytes, [double]$physical) {
@@ -1485,105 +1250,258 @@ function Update-Hero([double]$bytes, [double]$physical) {
     $count.EasingFunction = $ease
     $ui.TxtReclaimValue.BeginAnimation([LiquidGlass.NumberText]::ValueProperty, $count)
 
-    $share = if ($physical -gt 0) { [Math]::Min(1.0, $bytes / $physical) } else { 0 }
-    [LiquidGlass.Motion]::Spring($ui.Ring, [LiquidGlass.Ring]::ProgressProperty, $share, 700, 0.12)
-    $pct = [System.Windows.Media.Animation.DoubleAnimation]::new($share * 100, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(900)))
-    $pct.EasingFunction = $ease
-    $ui.TxtPercent.BeginAnimation([LiquidGlass.NumberText]::ValueProperty, $pct)
+    $script:ReclaimBytes = $bytes
+    Update-Memory
 }
+
+# Memory in use, read from Windows the way Task Manager does (total minus available). Runs on a timer, so the ring, the
+# percent and the big number follow Task Manager without a rescan. The pink end of the ring is what Purge can free.
+$script:ReclaimBytes = [double]0
+$script:ShownMem = @{ Gb = -1.0; Pct = -1; Share = -1.0; Hl = -1.0; Total = -1.0 }
+function Update-Memory {
+    $m = [TaskbarDetector]::PhysicalMemory()
+    $total = [double]$m[0]
+    if ($total -le 0) { return }
+    $used = [Math]::Max(0.0, $total - [double]$m[1])
+    $share = [Math]::Min(1.0, $used / $total)
+    $hl = [Math]::Min($share, $script:ReclaimBytes / $total)
+    if ($script:ReclaimBytes -gt 0) { $hl = [Math]::Min($share, [Math]::Max($hl, 0.015)) }   # always visible when there is something
+    $gb = [Math]::Round($used / 1GB, 1)
+    $pct = [int][Math]::Round($share * 100)
+    $s = $script:ShownMem
+    $ms = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(700))
+    $ease = [System.Windows.Media.Animation.QuarticEase]::new(); $ease.EasingMode = 'EaseOut'
+    if ($s.Total -ne $total) { $s.Total = $total; $ui.TxtUsedTotal.Text = 'GB of {0:N1} GB' -f ($total / 1GB) }
+    if ($s.Gb -ne $gb) {
+        $s.Gb = $gb
+        $a = [System.Windows.Media.Animation.DoubleAnimation]::new($gb, $ms); $a.EasingFunction = $ease
+        $ui.TxtUsedValue.BeginAnimation([LiquidGlass.NumberText]::ValueProperty, $a)
+    }
+    if ($s.Pct -ne $pct) {
+        $s.Pct = $pct
+        $a = [System.Windows.Media.Animation.DoubleAnimation]::new([double]$pct, $ms); $a.EasingFunction = $ease
+        $ui.TxtPercent.BeginAnimation([LiquidGlass.NumberText]::ValueProperty, $a)
+    }
+    if ([Math]::Abs($s.Share - $share) -ge 0.002 -or [Math]::Abs($s.Hl - $hl) -ge 0.002) {
+        $s.Share = $share; $s.Hl = $hl
+        [LiquidGlass.Motion]::Ease($ui.Ring, [LiquidGlass.Ring]::ProgressProperty, $share, 700)
+        [LiquidGlass.Motion]::Ease($ui.Ring, [LiquidGlass.Ring]::HighlightProperty, $hl, 700)
+    }
+}
+$script:MemTimer = [System.Windows.Threading.DispatcherTimer]::new([System.Windows.Threading.DispatcherPriority]::Background)
+$script:MemTimer.Interval = [TimeSpan]::FromMilliseconds(1500)
+$script:MemTimer.Add_Tick({ try { Update-Memory } catch {} })
 
 function Update-FromScan($data) {
     $script:HasScanned = $true
-    $script:CurrentTargetsToKill = @($data.Targets)
-    $script:SafeProcNames = @($data.Safe)
-    $script:ProtectedPids = @($data.ProtectedPids)
-    $groups = @($data.TargetGroups)
-    $protected = @($data.Protected)
-    $script:TargetGroupCount = $groups.Count
+    $script:RunningItems = @($data.Running)
+    $script:RunningDirty = $true
+    $ui.TabRunningCount.Text = "$($script:RunningItems.Count)"
+    $script:CurrentItems = @($data.Items)
+    $script:CurrentTargets = @($data.Targets)
+    # Background: everything running without a window, what Purge closes first, then what it skips (shield).
+    # Protected: what you are using: apps open on screen, apps you keep, and what runs in a terminal.
+    $mineTab = @('window', 'kept', 'terminal')
+    $background = @($script:CurrentItems | Where-Object { $_.Closable -or $mineTab -notcontains $_.Protection })
+    $protected = @($script:CurrentItems | Where-Object { -not $_.Closable -and $mineTab -contains $_.Protection })
+    $script:TargetGroupCount = $background.Count
     $script:ProtectedCount = $protected.Count
 
-    $instances = $script:CurrentTargetsToKill.Count
-    $ui.ChipTargets.Text = if ($instances -eq 1) { '1 process' } else { "$instances processes" }
-    $ui.ChipProtected.Text = "$($protected.Count) protected"
-    $ui.TabBackgroundCount.Text = "$($groups.Count)"
+    $processes = [int](($script:CurrentTargets | Where-Object { $_.Kind -eq 'process' } | Measure-Object -Property Count -Sum).Sum)
+    $ui.ChipTargets.Text = if ($processes -eq 1) { '1 process' } else { "$processes processes" }
+    $ui.ChipProtected.Text = "$($script:CurrentItems.Count - $script:CurrentTargets.Count) skipped"
+    $ui.TabBackgroundCount.Text = "$($background.Count)"
     $ui.TabProtectedCount.Text = "$($protected.Count)"
-    $ui.TxtSubtitle.Text = switch ($protected.Count) {
-        0 { 'No open apps to protect' }
-        1 { 'Protecting 1 app' }
-        default { "Protecting $($protected.Count) apps" }
-    }
+    $ui.TxtSubtitle.Text = "$($data.ProcessCount) processes $Dot $($data.ServiceCount) services $Dot $($data.HiddenCount) limited"
+    $ui.TxtSubtitle.ToolTip = "Last scan $(Get-Date -Format 'HH:mm:ss'). Windows hid details for $($data.HiddenCount) processes. F5 to refresh."
 
     $script:IconQueue.Clear()
     $ui.PnlTargetApps.Children.Clear()
     $ui.PnlProtectedApps.Children.Clear()
+    $ui.PnlRunning.Children.Clear()
+    if ($script:ActiveTab -eq 'Running') { Update-RunningView }
 
-    for ($i = 0; $i -lt $groups.Count; $i++) {
-        $g = $groups[$i]
-        $title = if ($g.Friendly) { $g.Friendly } else { $g.Name }
-        $countText = if ($g.Count -eq 1) { '1 process' } else { "$($g.Count) processes" }
-        $subtitle = if ($title -ieq $g.Name) { $countText } else { "$($g.Name) $Dot $countText" }
-        $index = if ($script:ActiveTab -eq 'Background') { $i } else { -1 }
-        [void]$ui.PnlTargetApps.Children.Add((New-AppRow -Title $title -Subtitle $subtitle -Trailing (Format-Bytes $g.Bytes) -Path $g.Path -KillName $g.Name -Protected $false -Last ($i -eq $groups.Count - 1) -Index $index))
-    }
-    for ($i = 0; $i -lt $protected.Count; $i++) {
-        $p = $protected[$i]
-        $title = if ($p.Friendly) { $p.Friendly } else { $p.Name }
-        $index = if ($script:ActiveTab -eq 'Protected') { $i } else { -1 }
-        [void]$ui.PnlProtectedApps.Children.Add((New-AppRow -Title $title -Subtitle $p.Title -Trailing '' -Path $p.Path -KillName $p.Name -Protected $true -Last ($i -eq $protected.Count - 1) -Index $index -Kept ([bool]$p.Kept)))
+    # Rows arrive sorted by section; each section gets a small header. Only the first rows animate in.
+    foreach ($list in @(@{ Items = $background; Panel = $ui.PnlTargetApps; Tab = 'Background' }, @{ Items = $protected; Panel = $ui.PnlProtectedApps; Tab = 'Protected' })) {
+        $items = $list.Items
+        $sectionCounts = @{}
+        foreach ($it in $items) { $sectionCounts[$it.Section] = 1 + [int]$sectionCounts[$it.Section] }
+        $lastSection = $null
+        $skipCount = @($items | Where-Object { -not $_.Closable }).Count
+        $shownSkip = $false
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $it = $items[$i]
+            # In Background, the rows Purge skips come after a divider that says so
+            if ($list.Tab -eq 'Background' -and -not $it.Closable -and -not $shownSkip) {
+                $shownSkip = $true
+                if ($null -eq $lastSection) {
+                    $clear = New-SectionHeader "All clear $Dot nothing for Purge to close" 0 $true
+                    $clear.Text = "ALL CLEAR  $Dot  NOTHING FOR PURGE TO CLOSE"
+                    $clear.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Green')
+                    [void]$list.Panel.Children.Add($clear)
+                    $lastSection = '__clear__'
+                }
+                $div = [System.Windows.Controls.StackPanel]::new()
+                $div.Margin = [System.Windows.Thickness]::new(18, $(if ($null -eq $lastSection) { 4 } else { 20 }), 18, 2)
+                $rule = [System.Windows.Controls.Border]::new(); $rule.Height = 1; $rule.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
+                $rule.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Separator')
+                $divTitle = [System.Windows.Controls.TextBlock]::new()
+                $divTitle.Text = "Purge skips these  $Dot  $skipCount"; $divTitle.FontSize = 13; $divTitle.FontWeight = [System.Windows.FontWeights]::SemiBold
+                $divTitle.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Label')
+                $divBody = [System.Windows.Controls.TextBlock]::new()
+                $divBody.Text = 'Hover for details. Kill or Stop is a one-time action. Double-click to change eligible rules.'
+                $divBody.FontSize = 11.5; $divBody.TextWrapping = [System.Windows.TextWrapping]::Wrap; $divBody.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
+                $divBody.SetResourceReference([System.Windows.Controls.TextBlock]::ForegroundProperty, 'Secondary')
+                if ($null -ne $lastSection) { [void]$div.Children.Add($rule) }
+                [void]$div.Children.Add($divTitle); [void]$div.Children.Add($divBody)
+                [void]$list.Panel.Children.Add($div)
+                $lastSection = '__divider__'
+            }
+            if ($it.Section -ne $lastSection) {
+                $title = if ($script:Sections -and $script:Sections.Contains($it.Section)) { $script:Sections[$it.Section].Title } else { $it.Section }
+                [void]$list.Panel.Children.Add((New-SectionHeader $title $sectionCounts[$it.Section] ($null -eq $lastSection)))
+                $lastSection = $it.Section
+            }
+            $isLast = ($i -eq $items.Count - 1) -or ($items[$i + 1].Section -ne $it.Section)
+            $index = if ($script:ActiveTab -eq $list.Tab -and $i -lt 20) { $i } else { -1 }
+            [void]$list.Panel.Children.Add((New-AppRow -Item $it -Last $isLast -Index $index))
+        }
     }
     if ($script:IconQueue.Count -gt 0) { $script:IconTimer.Start() }
 
-    Update-Hero ([double]$data.TotalBytes) ([double]$data.PhysicalBytes)
+    Update-Hero ([double]$data.TargetBytes) ([double]$data.PhysicalBytes)
     Update-PurgeButton
     Update-EmptyState
 }
 
-# Extra never-kill names from targets.json ("whitelistProcesses"), so anyone can protect their own apps
-function Get-UserWhitelist {
-    try {
-        if (Test-Path $configFile) { return @((Get-Content -Raw -Path $configFile | ConvertFrom-Json).whitelistProcesses) }
-    } catch {}
-    return @()
+# Lists from targets.json: "whitelistProcesses" / "keepServices" (never close) and "releasedProcesses" /
+# "releasedServices" (protected items you released by double-click, so Purge and Hot Dang close them).
+# Broken = the file exists but can't be read: Purge then refuses to run, so nothing you kept is closed by mistake.
+function Get-UserKeep { Read-KeepConfig $configFile }
+
+# The arguments every engine call shares
+function Get-EngineArgs($keep) {
+    @{ EnginePath = $EnginePath; UserKeep = $keep.Processes; UserKeepServices = $keep.Services; IsAdmin = [bool]$isAdmin
+       Released = $keep.Released; ReleasedServices = $keep.ReleasedServices; HotDang = [bool]$script:HotDangOn }
 }
 
-# Adds or removes one name in targets.json ("whitelistProcesses"). Returns $false, and leaves the file alone, if it
-# exists but can't be read as JSON (so a hand-edited file with a typo is never overwritten).
-function Set-KeptName([string]$Name, [bool]$Keep) {
+# Adds or removes one name in a targets.json list. Returns $false, and leaves the file alone, if it exists but can't
+# be read as JSON (so a hand-edited file with a typo is never overwritten).
+function Set-KeptName([string]$Name, [bool]$Keep, [string]$Key = 'whitelistProcesses') {
     $config = [PSCustomObject]@{ whitelistProcesses = @() }
     if (Test-Path $configFile) {
-        try { $config = Get-Content -Raw -Path $configFile | ConvertFrom-Json } catch { return $false }
-        if (-not $config) { $config = [PSCustomObject]@{ whitelistProcesses = @() } }
+        try {
+            $text = [System.IO.File]::ReadAllText($configFile)
+            if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+            $config = $text | ConvertFrom-Json -ErrorAction Stop
+        } catch { return $false }
+        if ($config -isnot [System.Management.Automation.PSCustomObject]) { return $false }
     }
     $names = [System.Collections.Generic.List[string]]::new()
-    foreach ($item in @($config.whitelistProcesses)) { if ($item -and ([string]$item -ine $Name)) { $names.Add([string]$item) } }
+    foreach ($item in @($config.$Key)) { if ($item -and ([string]$item -ine $Name)) { $names.Add([string]$item) } }
     if ($Keep) { $names.Add($Name) }
+    $config | Add-Member -NotePropertyName $Key -NotePropertyValue $names.ToArray() -Force
+    if ($Key -ne 'whitelistProcesses' -and $names.Count -eq 0 -and -not $Keep) { $config.PSObject.Properties.Remove($Key) }
 
-    $others = @($config.PSObject.Properties | Where-Object { $_.Name -ne 'whitelistProcesses' })
-    if ($others.Count -gt 0) {
-        $config | Add-Member -NotePropertyName whitelistProcesses -NotePropertyValue $names.ToArray() -Force
-        $json = $config | ConvertTo-Json -Depth 10
-    } else {
+    $props = @($config.PSObject.Properties)
+    $simple = $true
+    foreach ($prop in $props) { foreach ($v in @($prop.Value)) { if ($null -ne $v -and $v -isnot [string]) { $simple = $false } } }
+    if ($simple) {
         # Same layout as the file ships with: one name per line
-        $json = "{`r`n  `"whitelistProcesses`": [`r`n" + (($names | ForEach-Object { '    ' + (ConvertTo-Json $_) }) -join ",`r`n") + "`r`n  ]`r`n}`r`n"
+        $blocks = foreach ($prop in $props) {
+            $values = @($prop.Value | Where-Object { $null -ne $_ })
+            $body = if ($values.Count -gt 0) { "`r`n" + (($values | ForEach-Object { '    ' + (ConvertTo-Json ([string]$_)) }) -join ",`r`n") + "`r`n  " } else { '' }
+            "  $(ConvertTo-Json $prop.Name): [$body]"
+        }
+        $json = "{`r`n" + ($blocks -join ",`r`n") + "`r`n}`r`n"
+    } else {
+        $json = $config | ConvertTo-Json -Depth 10
     }
-    try { [System.IO.File]::WriteAllText($configFile, $json, [System.Text.UTF8Encoding]::new($false)) } catch { return $false }
-    return $true
+    # Written to a temporary file first and swapped in, so Bodyguard and Quick Purge never read a half-written file
+    # (Bodyguard may be reading it at that moment: try again a few times before giving up)
+    $tmp = "$configFile.$([guid]::NewGuid()).saving"
+    for ($try = 1; $try -le 6; $try++) {
+        try {
+            [System.IO.File]::WriteAllText($tmp, $json, [System.Text.UTF8Encoding]::new($false))
+            if (Test-Path $configFile) { [System.IO.File]::Replace($tmp, $configFile, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $configFile) }
+            return $true
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            if ($try -lt 6) { Start-Sleep -Milliseconds 120 }
+        } catch { break }
+    }
+    Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+    return $false
 }
 
-# Double-click on a row: a background app becomes "always kept" (Protected tab), an always-kept app goes back
-function Switch-KeptApp($tag) {
-    if ($script:Busy -or -not $tag -or [string]::IsNullOrWhiteSpace($tag.Name)) { return }
-    if ($tag.Protected -and -not $tag.Kept) {
-        Show-Hud "$($tag.Title) Is Already Protected" 'Apps open on screen or in the taskbar are always kept.' 'info'
+# A warning question in a standard Windows dialog. Returns the button pressed ('Yes', 'No', 'OK' or 'Cancel').
+function Show-Question([string]$Text, [string]$Title, [string]$Buttons = 'YesNo') {
+    $default = if ($Buttons -eq 'OKCancel') { 'Cancel' } else { 'No' }
+    [string][System.Windows.MessageBox]::Show($window, $Text, $Title, $Buttons, 'Warning', $default)
+}
+
+# Asks before releasing something vital. Returns $true to go ahead.
+function Confirm-Release($item) {
+    if (-not $item.Warning) { return $true }
+    $after = 'Future purges and Bodyguard can close it whenever the safety checks allow it.'
+    $text = "$($item.Warning)`r`n`r`nIt is protected because: $($item.Reason).`r`n`r`nRelease it anyway? $after`r`nTo undo, double-click its row again."
+    $answer = Show-Question $text "Release $($item.Title)?" 'YesNo'
+    return $answer -eq 'Yes'
+}
+
+# Double-click on a row:
+#  - a background item becomes "always kept" (Protected tab); a kept item goes back
+#  - a protected item is released to Background (with a warning first if it is vital); a released item goes back
+#  - things Windows can't run without, or blocks closing, can't be released: it says why
+function Switch-KeptApp($item) {
+    if ($SimulateOnly) { Show-Hud 'Simulation' 'Your saved rules have not changed.' 'info'; return }
+    if ($script:Busy -or $script:Ending -or -not $item -or [string]::IsNullOrWhiteSpace($item.Name)) { return }
+    if ((Get-UserKeep).Broken) { Show-Hud 'Cannot edit rules' 'Fix targets.json first.' 'warning'; return }
+    $isService = $item.Kind -eq 'service'
+    $key = if ($isService) { 'keepServices' } else { 'whitelistProcesses' }
+    $releaseKey = if ($isService) { 'releasedServices' } else { 'releasedProcesses' }
+    # A per-user service is saved by its base name: its suffix (_845b2) changes at every sign-in
+    $saveName = if ($isService) { $item.Name -replace '_[0-9a-f]{4,8}$', '' } else { $item.Name }
+    $alsoName = if ($saveName -ne $item.Name) { $item.Name } else { $null }
+    if ($item.Category -eq 'released') {
+        if ($alsoName) { [void](Set-KeptName $alsoName $false $releaseKey) }
+        if (-not (Set-KeptName $saveName $false $releaseKey)) { Show-Hud "Couldn't Save" 'targets.json could not be read or written. Check it with Ctrl+,' 'warning'; return }
+        Show-Hud "$($item.Title) Is Protected Again" 'Purge skips it again.' 'success'
+        Start-Scan
         return
     }
-    $keep = -not $tag.Protected
-    if (-not (Set-KeptName $tag.Name $keep)) {
+    if ($item.Closable) { $keep = $true }
+    elseif ($item.Protection -eq 'kept') { $keep = $false }
+    elseif ($item.Protection -eq 'window' -or $item.Protection -eq 'terminal') {
+        $why = if ($item.Block) { $item.Block } else { 'Apps open on screen, and anything running in a terminal, are kept: use Kill to close it once.' }
+        Show-Hud "$($item.Title) Is Open" $why 'info'
+        return
+    } elseif ($item.Releasable) {
+        if (-not (Confirm-Release $item)) { return }
+        if (-not (Set-KeptName $saveName $true $releaseKey)) { Show-Hud "Couldn't Save" 'targets.json could not be read or written. Check it with Ctrl+,' 'warning'; return }
+        # Releasing also takes it off your keep list, or the keep would win
+        [void](Set-KeptName $saveName $false $key)
+        if ($alsoName) { [void](Set-KeptName $alsoName $false $key) }
+        $how = if ($item.NeedsAdmin -or $item.Level -eq 'system') { ' (system items need administrator)' } else { '' }
+        Show-Hud "Released $($item.Title)" "Purge$(if (-not $item.Minimum) { ' and Hot Dang' }) will close it$how. Double-click it again to undo." 'info'
+        Start-Scan
+        return
+    } else {
+        $why = if ($item.Block) { $item.Block } else { "$($item.Reason). Windows can't run without it, or blocks closing it." }
+        Show-Hud "$($item.Title) Can't Be Released" $why 'warning'
+        return
+    }
+    if ($alsoName) { [void](Set-KeptName $alsoName $false $key) }
+    if (-not (Set-KeptName $saveName $keep $key)) {
         Show-Hud "Couldn't Save" 'targets.json could not be read or written. Check it with Ctrl+,' 'warning'
         return
     }
-    if ($keep) { Show-Hud "Moved $($tag.Title) to Protected" 'It will never be closed. Double-click it there to undo.' 'success' }
-    else { Show-Hud "Moved $($tag.Title) to Background" 'Purge will close it again when it runs in the background.' 'info' }
+    # Keeping something also takes it off the released list
+    if ($keep) { [void](Set-KeptName $saveName $false $releaseKey); if ($alsoName) { [void](Set-KeptName $alsoName $false $releaseKey) } }
+    # A service can also be kept through the name of the one process that runs it: release that too (never a shared
+    # Windows host such as svchost, which only ever keeps by service name)
+    if (-not $keep -and $isService -and $item.HostName -and $item.HostName -ne 'svchost') { [void](Set-KeptName $item.HostName $false 'whitelistProcesses') }
+    if ($keep) { Show-Hud "Moved $($item.Title) to Protected" 'It will never be closed. Double-click it there to undo.' 'success' }
+    else { Show-Hud "Moved $($item.Title) to Background" 'Purge will close it again when it runs in the background.' 'info' }
     Start-Scan
 }
 
@@ -1591,11 +1509,24 @@ function Start-Scan {
     if ($script:Scanning) { $script:ScanQueued = $true; return }
     $script:Scanning = $true
     Start-Spin $ui.RescanSpin 900
-    Invoke-Async $ScanWork @{ CoreWhitelist = $coreOSWhitelist; UserWhitelist = (Get-UserWhitelist) } {
+    $keep = Get-UserKeep
+    if ($keep.Broken -and -not $script:WarnedBrokenConfig) {
+        $script:WarnedBrokenConfig = $true
+        Show-Hud "targets.json Can't Be Read" 'Purge is off until it is fixed, so nothing you kept gets closed. Fix it with Ctrl+,' 'warning'
+    }
+    if (-not $keep.Broken) { $script:WarnedBrokenConfig = $false }
+    $script:LastAsyncError = $null
+    Invoke-Async $ScanWork (Get-EngineArgs $keep) {
         param($data)
         $script:Scanning = $false
         Stop-Spin $ui.RescanSpin
-        if ($data) { Update-FromScan $data }
+        if ($data -and $data.Items) { Update-FromScan $data }
+        else {
+            $ui.TxtSubtitle.Text = "Scan failed $Dot press Rescan"
+            $script:CurrentTargets = @()
+            Update-PurgeButton
+            Show-Hud 'Scan Failed' $(if ($script:LastAsyncError) { $script:LastAsyncError } else { 'Rescan before closing tasks.' }) 'warning'
+        }
         if ($script:ScanQueued) { $script:ScanQueued = $false; Start-Scan }
         # Give back the transient scan objects once the list has settled
         Invoke-Later 1500 { [System.GC]::Collect(); [System.GC]::WaitForPendingFinalizers() }
@@ -1639,68 +1570,316 @@ function Show-Hud([string]$Title, [string]$Body, [string]$Kind = 'success') {
 # ---------------------------------------------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------------------------------------------
-function Kill-SpecificProcess ($procName, [bool]$includeProtected = $false) {
-    if ([string]::IsNullOrWhiteSpace($procName)) { return }
+# Keep the force action explicit, with Cancel as the safe default. The dialog is bound to the
+# original selection. Only the separate All Running view can turn a group into an individual PID.
+function Confirm-TaskAction($item) {
+    $service = $item.Kind -eq 'service'
+    $prompt = [System.Windows.Window]::new()
+    $prompt.Owner = $window
+    $prompt.WindowStartupLocation = 'CenterOwner'
+    $prompt.ResizeMode = 'NoResize'
+    $prompt.SizeToContent = 'Height'
+    $prompt.ShowInTaskbar = $false
+    $prompt.Width = 430
+    $prompt.Title = if ($service) { 'Stop service' } else { 'End task' }
+    $prompt.Background = $window.Resources['Tooltip']
+    $prompt.Foreground = $window.Resources['Label']
+    $body = [System.Windows.Controls.StackPanel]::new()
+    $body.Margin = [System.Windows.Thickness]::new(20)
+    $prompt.Content = $body
+    $heading = [System.Windows.Controls.TextBlock]::new()
+    $heading.Text = $item.Title
+    $heading.FontWeight = 'SemiBold'; $heading.FontSize = 16; $heading.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($heading)
+    $description = [System.Windows.Controls.TextBlock]::new()
+    $selection = "$($item.Name)  $Dot  PID $($item.Pids -join ', ')"
+    if ($item.Count -gt 1) { $selection = "$($item.Count) processes selected. Use All Running to select just one.`n$selection" }
+    $warning = if ($service) { 'Stopping this service may interrupt other apps. Its startup settings will stay the same.' }
+               else { 'Try close allows two seconds to exit and leaves responsive windows open. Kill now ends the selection immediately and can discard unsaved work.' }
+    $description.Text = "$selection`n$($item.Path)`n`n$warning"
+    $description.TextWrapping = 'Wrap'; $description.FontSize = 13
+    $description.Margin = [System.Windows.Thickness]::new(0,8,0,18)
+    [void]$body.Children.Add($description)
+    $buttons = [System.Windows.Controls.StackPanel]::new()
+    $buttons.Orientation = 'Horizontal'; $buttons.HorizontalAlignment = 'Right'
+    [void]$body.Children.Add($buttons)
+    $choices = if ($service) { 'Stop service','Cancel' } else { 'Try close','Kill now','Cancel' }
+    foreach ($choice in $choices) {
+        $button = [System.Windows.Controls.Button]::new()
+        $button.Content = $choice; $button.Tag = $prompt
+        $button.Margin = [System.Windows.Thickness]::new(8,0,0,0)
+        $button.Padding = [System.Windows.Thickness]::new(15,6,15,6)
+        if ($choice -eq 'Cancel') { $button.IsDefault = $true; $button.IsCancel = $true }
+        else {
+            if ($choice -ne 'Try close') { $button.Foreground = [System.Windows.Media.Brushes]::DarkRed }
+            $button.Add_Click({ param($s,$e) $s.Tag.Tag = $s.Content; $s.Tag.DialogResult = $true })
+        }
+        [void]$buttons.Children.Add($button)
+    }
+    if ($prompt.ShowDialog()) { return $prompt.Tag }
+}
 
-    $forbidden = @("System", "Idle", "Registry", "smss", "csrss", "wininit", "services", "lsass", "winlogon", "dwm", "sihost", "explorer", "powershell", "pwsh", "Antigravity IDE")
-    if ($procName -in $forbidden) {
-        Show-Hud "Can't End $procName" 'It is a critical system process.' 'warning'
+function Kill-SpecificProcess ($item) {
+    if ($script:Busy -or $script:Ending -or -not $item -or [string]::IsNullOrWhiteSpace($item.Name)) { return }
+    if (-not (Test-UserEndable $item)) {
+        Show-Hud "Can't End $($item.Title)" "$($item.Reason). Closing it could make Windows unstable." 'warning'
         return
     }
-
-    Invoke-Async $KillWork @{ Name = $procName; ProtectedPids = @($script:ProtectedPids); IncludeProtected = $includeProtected; WhatIf = [bool]$SimulateOnly } {
+    if ($script:HotDangChecking) { return }
+    $choice = if ($SimulateOnly) { 'Simulation' } else { Confirm-TaskAction $item }
+    if (-not $choice) { return }
+    $keep = Get-UserKeep
+    if ($keep.Broken) { Show-Hud 'Cannot verify settings' 'Fix targets.json before ending tasks.' 'warning'; return }
+    $script:Ending = $true
+    $script:LastAsyncError = $null
+    Show-Hud "Checking $($item.Name)" 'Verifying the selected task and its permissions.' 'info'
+    Invoke-Async $KillWork ((Get-EngineArgs $keep) + @{ Item = $item; WhatIf = [bool]$SimulateOnly; Force = ($choice -eq 'Kill now') }) {
         param($result)
-        $n = if ($result) { [int]$result.Killed } else { 0 }
-        $failed = if ($result) { [int]$result.Failed } else { 0 }
+        $script:Ending = $false
+        $n = if ($result) { [int]$result.Closed } else { 0 }
+        $failed = if ($result) { [int]$result.Failed } else { 1 }
+        $name = if ($result -and $result.Name) { $result.Name } else { 'It' }
+        $waiting = if ($result -and $result.Waiting) { [int]$result.Waiting } else { 0 }
         $what = if ($n -eq 1) { '1 instance' } else { "$n instances" }
-        if ($SimulateOnly) { Show-Hud "Would End $($result.Name)" "$what $Dot simulation, nothing was closed" 'info' }
-        elseif ($n -eq 0 -and $failed -gt 0) { Show-Hud "Couldn't End $($result.Name)" 'Windows refused to close it.' 'warning' }
-        elseif ($failed -gt 0) { Show-Hud "Ended $($result.Name)" "$what closed $Dot $failed refused to close" 'warning' }
-        else { Show-Hud "Ended $($result.Name)" "$what closed" 'success' }
+        if (-not $result) { Show-Hud "Could not finish" $script:LastAsyncError 'warning' }
+        elseif ($n -eq 0 -and $result.Message -and $waiting -eq 0) { Show-Hud "Could not end $name" $result.Message 'warning' }
+        elseif ($SimulateOnly) { Show-Hud "Would End $name" "$what $Dot simulation, nothing was closed" 'info' }
+        elseif ($waiting -gt 0) { Show-Hud "$name Is Waiting for You" 'It may be asking to save your changes. Answer it there.' 'info' }
+        elseif ($n -eq 0 -and $failed -gt 0) { Show-Hud "Couldn't End $name" 'It already closed, Windows refused, or it is protected now.' 'warning' }
+        elseif ($failed -gt 0) { Show-Hud "Ended $name" "$what closed $Dot $failed refused to close" 'warning' }
+        else { Show-Hud "Ended $name" "$what closed" 'success' }
         Invoke-Later 350 { Start-Scan }
     }
 }
 
 function Start-Purge {
-    if ($script:Busy -or $script:Scanning) { return }
-    if (@($script:CurrentTargetsToKill).Count -eq 0) {
-        if ($script:HasScanned) { Show-Hud 'All Clear' 'Nothing is running in the background.' 'success' }
+    if ($script:Busy -or $script:Ending -or $script:Scanning -or $script:HotDangChecking) { return }
+    if (-not $script:HasScanned) { Start-Scan; return }
+    if ($script:ActiveTab -eq 'Running' -and $ui.TaskSearch.Text.Trim()) {
+        if ((Show-Question 'Search only filters the list. Purge will check all eligible background tasks, including hidden results. Continue?' 'Purge all targets?' 'OKCancel') -ne 'OK') { return }
+    }
+    $keep = Get-UserKeep
+    if ($keep.Broken) {
+        Show-Hud "Purge Is Off" 'targets.json can''t be read, so your kept apps aren''t known. Fix it with Ctrl+,' 'warning'
         return
     }
     $script:Busy = $true
     Update-PurgeButton
+    Update-HotDangButton
     $i = 0
-    foreach ($row in $ui.PnlTargetApps.Children) {
+    foreach ($row in @($ui.PnlTargetApps.Children | Where-Object { $_.Tag -is [hashtable] -and $_.Tag.Item -and $_.Tag.Item.Closable -and -not $_.Tag.Item.NeedsAdmin })) {
         $dim = [System.Windows.Media.Animation.DoubleAnimation]::new(0.35, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(260)))
         $dim.BeginTime = [TimeSpan]::FromMilliseconds([Math]::Min($i, 16) * 18)
         $row.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $dim)
         $i++
     }
 
-    $targets = @(foreach ($p in $script:CurrentTargetsToKill) {
-        $ws = [long]0
-        try { $ws = $p.WorkingSet64 } catch {}
-        [PSCustomObject]@{ Id = $p.Id; Name = $p.ProcessName; WorkingSet = $ws }
-    })
-    Invoke-Async $PurgeWork @{ Targets = $targets; Services = $script:ServicesToStop; IsAdmin = [bool]$isAdmin; SafeNames = @($script:SafeProcNames); ProtectedPids = @($script:ProtectedPids); WhatIf = [bool]$SimulateOnly } {
+    Invoke-Async $PurgeWork ((Get-EngineArgs $keep) + @{ Listed = @($script:CurrentTargets); WhatIf = [bool]$SimulateOnly }) {
         param($result)
         $script:Busy = $false
-        $killed = if ($result) { [int]$result.Killed } else { 0 }
+        Update-HotDangButton
+        $closed = if ($result) { [int]$result.Closed } else { 0 }
         $failed = if ($result) { [int]$result.Failed } else { 0 }
         $freed = Format-Bytes $(if ($result) { [double]$result.Bytes } else { 0 })
-        $noun = if ($killed -eq 1) { 'process' } else { 'processes' }
-        if ($SimulateOnly) { Show-Hud "Would Free About $freed" "$killed background $noun $Dot simulation" 'info' }
-        elseif ($failed -gt 0) { Show-Hud "Freed $freed" "Closed $killed background $noun $Dot $failed refused to close" 'warning' }
-        else { Show-Hud "Freed $freed" "Closed $killed background $noun" 'success' }
+        $noun = if ($closed -eq 1) { 'item' } else { 'items' }
+        # A purge while Bodyguard is on can stop Hot Dang's Windows services too: start them again when it is turned off
+        if ($result -and $script:Guard) { $script:HotDangStoppedAuto = @(@($script:HotDangStoppedAuto) + @($result.StoppedAuto) | Where-Object { $_ } | Select-Object -Unique) }
+        if (-not $result) { Show-Hud "Purge Didn't Run" 'Something went wrong. Press Rescan and try again.' 'warning' }
+        elseif ($closed -eq 0 -and $failed -eq 0) { Show-Hud 'No eligible targets' 'Hover over a shield or a gray action icon for the reason.' 'info' }
+        elseif ($SimulateOnly) { Show-Hud "Would Free About $freed" "$closed background $noun $Dot simulation" 'info' }
+        elseif ($failed -gt 0) { Show-Hud "Freed $freed" "Closed $closed background $noun $Dot $failed refused to close" 'warning' }
+        else { Show-Hud "Freed $freed" "Closed $closed background $noun" 'success' }
         Update-PurgeButton
         # Allow OS kernel 600ms to finalize process teardown before updating the UI
         Invoke-Later 600 { Start-Scan }
     }
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Hot Dang and Bodyguard
+# ---------------------------------------------------------------------------------------------------------------
+$Glyphs.Flame = 'M10,1.5 C11,5 15.5,7 15.5,12 C15.5,15.6 13,18.5 10,18.5 C7,18.5 4.5,15.6 4.5,12.3 C4.5,9.6 6,8 7.2,6.6 C7.4,8.6 8.3,9.8 9.4,10.2 C8.8,7 9.2,4 10,1.5 Z'
+$Glyphs.Guard = 'M10,1.6 L16.6,4.2 L16.6,9.4 C16.6,13.5 13.8,16.6 10,18.4 C6.2,16.6 3.4,13.5 3.4,9.4 L3.4,4.2 Z'
+
+function Update-HotDangButton {
+    $guard = [bool]$script:Guard
+    $ui.IcoHotDang.Data = [System.Windows.Media.Geometry]::Parse($(if ($guard) { $Glyphs.Guard } else { $Glyphs.Flame }))
+    $ui.HotDangBar.SetResourceReference([LiquidGlass.GlassSurface]::TintColorProperty, $(if ($guard) { 'GuardTintColor' } else { 'HotDangTintColor' }))
+    if ($script:HotDangChecking) { $ui.TxtHotDang.Text = "Checking$Ellipsis" }
+    elseif ($guard) {
+        $closed = [int]$script:Guard.State.Closed
+        $ui.TxtHotDang.Text = if ($closed -gt 0) { "Bodyguard On $Dot $closed" } else { 'Bodyguard On' }
+        $ui.BtnHotDang.ToolTip = 'Bodyguard is closing anything that starts again. Click to turn it off.'
+    } else {
+        $ui.TxtHotDang.Text = 'Hot Dang'
+        $ui.BtnHotDang.ToolTip = 'Hot Dang: close everything except open apps, apps you keep and what Windows needs. Then Bodyguard keeps it that way.'
+    }
+    $ui.HotDangBar.Interactive = -not ($script:Busy -or $script:HotDangChecking)
+}
+
+function Start-HotDang {
+    if ($script:Guard) { Stop-Bodyguard; return }
+    if ($script:Busy -or $script:Ending -or $script:Scanning -or $script:HotDangChecking) { return }
+    $keep = Get-UserKeep
+    if ($keep.Broken) {
+        Show-Hud 'Hot Dang Is Off' 'targets.json can''t be read, so your kept apps aren''t known. Fix it with Ctrl+,' 'warning'
+        return
+    }
+    # 1. See what Hot Dang would close right now, and ask
+    $script:HotDangChecking = $true
+    Update-HotDangButton
+    $scanArgs = Get-EngineArgs $keep
+    $scanArgs.HotDang = $true
+    Invoke-Async $ScanWork $scanArgs {
+        param($data)
+        $script:HotDangChecking = $false
+        Update-HotDangButton
+        if (-not ($data -and $data.Items)) { Show-Hud "Hot Dang Didn't Run" 'The check failed. Press Rescan and try again.' 'warning'; return }
+        $targets = @($data.Targets)
+        $count = [int](($targets | Where-Object { $_.Kind -ne 'service' } | Measure-Object -Property Count -Sum).Sum) + @($targets | Where-Object { $_.Kind -eq 'service' }).Count
+        $adminOnly = @($data.Items | Where-Object { $_.Closable -and $_.NeedsAdmin }).Count
+        $hd = @($targets | Where-Object { $_.Category -eq 'hotdang' })
+        $extra = [int](($hd | Where-Object { $_.Kind -ne 'service' } | Measure-Object -Property Count -Sum).Sum) + @($hd | Where-Object { $_.Kind -eq 'service' }).Count
+        $text = "Hot Dang closes $count items now (about $(Format-Bytes ([double]$data.TargetBytes))), $extra of them parts that Purge normally leaves alone: " +
+                "Windows extras (search, widgets, Xbox, phone sync, diagnostics, printing), driver and hardware helpers, audio enhancers and updaters.`r`n`r`n" +
+                "It keeps: apps open on screen, apps you keep, and the Windows minimum (network and Wi-Fi, sound, display, keyboard and mouse, sign-in and security). " +
+                "Security stays protected. VPN, remote access, virtual machines, databases and sync tools are kept by default.`r`n`r`n" +
+                "Then Bodyguard keeps watching and closes anything that starts again, until you click the button again or close this window. " +
+                "Some Windows features stay off while it is on; they come back when you turn it off or restart."
+        if ($adminOnly -gt 0) { $text += "`r`n`r`n$adminOnly system items need administrator and will be left running." }
+        if ($SimulateOnly) { $text += "`r`n`r`nSimulation: nothing will really be closed." }
+        $answer = Show-Question $text 'Hot Dang?' 'OKCancel'
+        if ($answer -ne 'OK') { return }
+        Invoke-HotDangPurge $targets
+    }
+}
+
+# 2. Close everything Hot Dang lists (the engine checks every item again first), then start Bodyguard
+function Invoke-HotDangPurge($targets) {
+    $keep = Get-UserKeep
+    if ($keep.Broken) { Show-Hud 'Hot Dang Is Off' 'targets.json can''t be read. Fix it with Ctrl+,' 'warning'; return }
+    $script:HotDangOn = $true
+    $script:Busy = $true
+    Update-PurgeButton
+    Update-HotDangButton
+    Invoke-Async $PurgeWork ((Get-EngineArgs $keep) + @{ Listed = $targets; WhatIf = [bool]$SimulateOnly }) {
+        param($result)
+        $script:Busy = $false
+        $closed = if ($result) { [int]$result.Closed } else { 0 }
+        $failed = if ($result) { [int]$result.Failed } else { 0 }
+        $freed = Format-Bytes $(if ($result) { [double]$result.Bytes } else { 0 })
+        $script:HotDangStoppedAuto = @(if ($result) { $result.StoppedAuto })
+        $script:HotDangStoppedServices = @(if ($result) { $result.StoppedServices })
+        if (-not $result) {
+            $script:HotDangOn = $false
+            Show-Hud "Hot Dang Didn't Finish" 'Bodyguard was not started. Rescan before trying again.' 'warning'
+            Update-PurgeButton; Update-HotDangButton; Start-Scan; return
+        }
+        elseif ($SimulateOnly) { Show-Hud "Hot Dang Would Free About $freed" "$closed items $Dot simulation $Dot Bodyguard on" 'info' }
+        elseif ($failed -gt 0) { Show-Hud "Hot Dang Freed $freed" "Closed $closed $Dot $failed refused $Dot Bodyguard on" 'warning' }
+        else { Show-Hud "Hot Dang Freed $freed" "Closed $closed items $Dot Bodyguard on" 'success' }
+        Start-Bodyguard
+        Update-PurgeButton
+        Invoke-Later 600 { Start-Scan }
+    }
+}
+
+function Start-Bodyguard {
+    if ($script:Guard) { return }
+    $state = [hashtable]::Synchronized(@{
+        Run = $true; Closed = 0; Bytes = [long]0; Passes = 0; LastError = $null; ErrorSeq = 0; LogTotal = 0
+        Log = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+        GiveUp = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+        StoppedAuto = [System.Collections.ArrayList]::Synchronized([System.Collections.ArrayList]::new())
+    })
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($BodyguardWork.ToString())
+    [void]$ps.AddParameters(@{ EnginePath = $EnginePath; State = $state; ConfigFile = $configFile; IsAdmin = [bool]$isAdmin; WhatIf = [bool]$SimulateOnly
+                               StoppedByHotDang = @($script:HotDangStoppedServices) })
+    $script:Guard = @{ State = $state; PS = $ps; Handle = $ps.BeginInvoke(); SeenTotal = 0; SeenErrors = 0; LastClosed = 0 }
+    $script:HotDangOn = $true
+    $script:GuardTimer.Start()
+    Update-HotDangButton
+}
+
+function Stop-Bodyguard([bool]$Quiet = $false) {
+    $g = $script:Guard
+    if (-not $g) { return }
+    $g.State.Run = $false
+    $script:GuardTimer.Stop()
+    $script:Guard = $null
+    $script:HotDangOn = $false
+    # The loop notices within a quarter of a second; it is disposed once it has finished its pass
+    $wait = [System.Windows.Threading.DispatcherTimer]::new()
+    $wait.Interval = [TimeSpan]::FromMilliseconds(250)
+    # Services set to start automatically that Hot Dang or Bodyguard stopped are started again, once the pass it is
+    # in has ended (so a service it stops in that last pass is included)
+    $restart = @(@($script:HotDangStoppedAuto) + @($g.State.StoppedAuto.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
+    $wait.Tag = @{ G = $g; Early = @($script:HotDangStoppedAuto) }
+    $script:HotDangStoppedAuto = @(); $script:HotDangStoppedServices = @()
+    $wait.Add_Tick({ param($s, $e)
+        $g = $s.Tag.G
+        if (-not $g.Handle.IsCompleted) { return }
+        $s.Stop()
+        try { $g.PS.EndInvoke($g.Handle) } catch {}; try { $g.PS.Dispose() } catch {}
+        $names = @(@($s.Tag.Early) + @($g.State.StoppedAuto.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
+        if ($names.Count -gt 0 -and -not $SimulateOnly) { Invoke-Async $RestartWork @{ Names = $names } { param($n) if ($n -gt 0) { Invoke-Later 400 { Start-Scan } } } }
+    })
+    $wait.Start()
+    if (-not $Quiet) {
+        $n = [int]$g.State.Closed
+        $verb = if ($SimulateOnly) { 'Would have closed' } else { 'Closed' }
+        $back = if ($restart.Count -gt 0) { "Starting $($restart.Count) Windows services again; the rest come back when needed." } else { 'Windows starts its parts again when they are needed.' }
+        Show-Hud 'Bodyguard Off' "$verb $n items while it was on. $back" 'info'
+        Update-HotDangButton
+        Start-Scan
+    }
+}
+
+# Shows what Bodyguard does, and refreshes the list after it closes something
+$script:GuardTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$script:GuardTimer.Interval = [TimeSpan]::FromMilliseconds(1000)
+$script:GuardTimer.Add_Tick({
+    $g = $script:Guard
+    if (-not $g) { $script:GuardTimer.Stop(); return }
+    if ($g.Handle.IsCompleted) {
+        # The loop ended on its own (an error it could not recover from): say so
+        $msg = $null
+        try { [void]$g.PS.EndInvoke($g.Handle) } catch { $msg = $_.Exception.Message }
+        Stop-Bodyguard $true
+        Show-Hud 'Bodyguard Stopped' $(if ($msg) { $msg } elseif ($g.State.LastError) { $g.State.LastError } else { 'It stopped unexpectedly. Press Hot Dang to start again.' }) 'warning'
+        Update-HotDangButton
+        return
+    }
+    Update-HotDangButton
+    # New log lines since the last tick (counted by a total that only goes up, so it keeps working past 200 lines)
+    $total = [int]$g.State.LogTotal
+    $log = @($g.State.Log.ToArray())
+    $newCount = [Math]::Min($total - $g.SeenTotal, $log.Count)
+    $fresh = if ($newCount -gt 0) { @($log | Select-Object -Last $newCount) } else { @() }
+    $g.SeenTotal = $total
+    $closedLine = @($fresh | Where-Object { $_ -match '  (Closed|Would close) ' } | Select-Object -Last 1)
+    $giveLine = @($fresh | Where-Object { $_ -match 'left alone' } | Select-Object -Last 1)
+    $errSeq = [int]$g.State.ErrorSeq
+    if ($giveLine) { Show-Hud 'Bodyguard Left Something Alone' (($giveLine[0] -split '  ', 2)[1]) 'info' }
+    elseif ($closedLine) { Show-Hud 'Bodyguard' (($closedLine[0] -split '  ', 2)[1]) 'success' }
+    elseif ($errSeq -ne $g.SeenErrors -and $g.State.LastError) {
+        $title = if ($g.State.LastError -like 'targets.json*') { 'Bodyguard Is Paused' } else { 'Bodyguard Hit a Problem' }
+        Show-Hud $title $g.State.LastError 'warning'
+    }
+    $g.SeenErrors = $errSeq
+    # Refresh the list after it closes something (at most every 5 seconds)
+    if ([int]$g.State.Closed -ne $g.LastClosed -and -not $script:Busy -and ([DateTime]::UtcNow - $script:LastGuardScan).TotalSeconds -ge 5) {
+        $g.LastClosed = [int]$g.State.Closed
+        $script:LastGuardScan = [DateTime]::UtcNow
+        Start-Scan
+    }
+})
+$script:LastGuardScan = [DateTime]::MinValue
+
 function Open-Config {
     if (Test-Path $configFile) {
-        Start-Process "notepad.exe" -ArgumentList "`"$configFile`""
+        Start-Process "$env:SystemRoot\System32\notepad.exe" -ArgumentList "`"$configFile`""
     }
 }
 
@@ -1722,8 +1901,10 @@ $ui.Traffic.Add_MouseLeave({ Fade $ui.GlyphClose 0 160; Fade $ui.GlyphMin 0 160 
 $ui.BtnRescan.Add_Click({ Start-Scan })
 $ui.BtnConfig.Add_Click({ Open-Config })
 $ui.BtnPurge.Add_Click({ Start-Purge })
+$ui.BtnHotDang.Add_Click({ Start-HotDang })
 $ui.TabBackground.Add_Click({ Select-Tab 'Background' })
 $ui.TabProtected.Add_Click({ Select-Tab 'Protected' })
+$ui.TabRunning.Add_Click({ Select-Tab 'Running' })
 $ui.SegTrack.Add_SizeChanged({ Update-ThumbGeometry })
 
 $window.Add_Activated({ Update-WindowActiveState })
@@ -1734,9 +1915,12 @@ $window.Add_PreviewKeyDown({
     param($s, $e)
     $ctrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
     if ($e.Key -eq 'F5' -or ($ctrl -and $e.Key -eq 'R')) { Start-Scan; $e.Handled = $true }
+    elseif ($ctrl -and $e.Key -eq 'F') { Select-Tab 'Running'; [void]$ui.TaskSearch.Focus(); $ui.TaskSearch.SelectAll(); $e.Handled = $true }
+    elseif ($e.Key -eq 'Escape' -and $script:ActiveTab -eq 'Running' -and $ui.TaskSearch.Text) { $ui.TaskSearch.Clear(); $e.Handled = $true }
     elseif ($e.Key -eq 'Escape' -or ($ctrl -and $e.Key -eq 'W')) { Close-Animated; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'D1') { Select-Tab 'Background'; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'D2') { Select-Tab 'Protected'; $e.Handled = $true }
+    elseif ($ctrl -and $e.Key -eq 'D3') { Select-Tab 'Running'; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'OemComma') { Open-Config; $e.Handled = $true }
 })
 
@@ -1760,9 +1944,24 @@ $ui.Root.Opacity = 0
 $window.Add_ContentRendered({
     Fade $ui.Root 1 220
     [LiquidGlass.GlassSurface]::TrackAll(600)
+    # Memory in use follows Task Manager from the first frame, before the first scan is back
+    try { Update-Memory } catch {}
+    $script:MemTimer.Start()
 })
 
 $window.Add_Closed({
+    $script:MemTimer.Stop()
+    $script:SearchTimer.Stop()
+    $script:IconTimer.Stop()
+    # Bodyguard only runs while this window is open: let it finish the pass it is in (a few seconds at most)
+    if ($script:Guard) {
+        $g = $script:Guard
+        $g.State.Run = $false
+        try { [void]$g.Handle.AsyncWaitHandle.WaitOne(8000) } catch {}
+        # Start again the Windows services Hot Dang and Bodyguard stopped (closing the window turns Bodyguard off)
+        $names = @(@($script:HotDangStoppedAuto) + @($g.State.StoppedAuto.ToArray()) | Where-Object { $_ } | Select-Object -Unique)
+        if ($names.Count -gt 0 -and -not $SimulateOnly) { try { [void](& $RestartWork $names) } catch {} }
+    }
     try { $script:Pool.Close() } catch {}
     # Troubleshooting: set PROCESSPURGE_DEBUGLOG to a file path to capture any script errors raised by the UI
     if ($env:PROCESSPURGE_DEBUGLOG) {
@@ -1771,6 +1970,7 @@ $window.Add_Closed({
 })
 
 Update-PurgeButton
+Update-HotDangButton
 Select-Tab 'Background' $false
 
 # Initial Scan & Show (the scan runs in the background while the window materializes)
