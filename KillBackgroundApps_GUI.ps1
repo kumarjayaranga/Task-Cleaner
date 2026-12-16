@@ -22,7 +22,7 @@ if (-not $isAdmin -and ($Elevate -or (-not $NoAutoElevate -and -not $SimulateOnl
     if (Start-AdminDashboard) { exit }
 }
 
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml -ErrorAction SilentlyContinue
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xaml, System.Windows.Forms -ErrorAction SilentlyContinue
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $configFile = Join-Path $scriptDir "targets.json"
@@ -342,6 +342,12 @@ $xaml = @'
                 </Setter.Value>
             </Setter>
         </Style>
+        <!-- Lists fade out under the floating action bar (normal window only) -->
+        <LinearGradientBrush x:Key="ListFade" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#FF000000" Offset="0"/>
+            <GradientStop Color="#FF000000" Offset="0.8"/>
+            <GradientStop Color="#10000000" Offset="1"/>
+        </LinearGradientBrush>
     </Window.Resources>
 
     <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
@@ -376,9 +382,14 @@ $xaml = @'
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
+                <!-- Maximized: a side rail (memory, biggest users, actions) and the three lists side by side -->
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="SideCol" Width="0"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
 
                 <!-- Unified toolbar (draggable) -->
-                <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent">
+                <Grid x:Name="TitleBar" Grid.Row="0" Grid.ColumnSpan="2" Background="Transparent">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="Auto"/>
@@ -393,7 +404,9 @@ $xaml = @'
                         <Button x:Name="BtnMinimize" Style="{StaticResource Traffic}" Background="#FEBC2E" BorderBrush="#DEA123" Margin="9,0,0,0" ToolTip="Minimize">
                             <Path x:Name="GlyphMin" Data="M0,0 L7,0" Stroke="#B3995700" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Opacity="0"/>
                         </Button>
-                        <Button x:Name="BtnZoom" Style="{StaticResource Traffic}" Background="{DynamicResource TrafficOff}" BorderBrush="{DynamicResource TrafficOffRim}" Margin="9,0,0,0" IsEnabled="False"/>
+                        <Button x:Name="BtnZoom" Style="{StaticResource Traffic}" Background="#28C840" BorderBrush="#1AAB29" Margin="9,0,0,0" ToolTip="Show everything on one screen (F11)">
+                            <Path x:Name="GlyphZoom" Data="M0.7,0.7 L4.6,0.7 L0.7,4.6 Z M6.3,6.3 L2.4,6.3 L6.3,2.4 Z" Fill="#B3005A00" Opacity="0"/>
+                        </Button>
                     </StackPanel>
 
                     <Border x:Name="AppIcon" Grid.Column="1" Width="28" Height="28" CornerRadius="7" Margin="18,0,10,0" VerticalAlignment="Center">
@@ -425,7 +438,7 @@ $xaml = @'
                 </Grid>
 
                 <!-- Memory overview -->
-                <Border x:Name="Hero" Grid.Row="1" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8" Padding="18,16,16,10">
+                <Border x:Name="Hero" Grid.Row="1" Grid.ColumnSpan="2" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8" Padding="18,16,16,10">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -481,7 +494,7 @@ $xaml = @'
                 </Border>
 
                 <!-- Segmented control with a Liquid Glass thumb -->
-                <Grid x:Name="Seg" Grid.Row="2" Height="32" Margin="0,12,0,12">
+                <Grid x:Name="Seg" Grid.Row="2" Grid.ColumnSpan="2" Height="32" Margin="0,12,0,12">
                     <Border CornerRadius="16" Background="{DynamicResource Fill}"/>
                     <Grid x:Name="SegTrack" Margin="2">
                         <lg:GlassSurface x:Name="SegThumb" HorizontalAlignment="Left" CornerRadius="-1" SourceName="Body"
@@ -516,25 +529,71 @@ $xaml = @'
                     </Grid>
                 </Grid>
 
-                <!-- Grouped list -->
-                <Border x:Name="ListSection" Grid.Row="3" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8">
+                <!-- Side rail card, maximized only: who uses the memory -->
+                <Border x:Name="SideCard" Grid.Row="3" Visibility="Collapsed" Margin="0,12,12,0" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8">
                     <Grid>
-                        <Grid.OpacityMask>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#FF000000" Offset="0"/>
-                                <GradientStop Color="#FF000000" Offset="0.8"/>
-                                <GradientStop Color="#10000000" Offset="1"/>
-                            </LinearGradientBrush>
-                        </Grid.OpacityMask>
-                        <ScrollViewer x:Name="ScrollTargets" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                      CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,6,0,76">
-                            <StackPanel x:Name="PnlTargetApps"/>
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                        <StackPanel Margin="18,14,16,8">
+                            <TextBlock Text="Biggest Memory Users" FontSize="15" FontWeight="SemiBold"/>
+                            <TextBlock Text="Click one to find it in All Running." FontSize="11.5" Foreground="{DynamicResource Secondary}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <ScrollViewer Grid.Row="1" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                      CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,0,0,84" OpacityMask="{StaticResource ListFade}">
+                            <StackPanel x:Name="PnlTop"/>
                         </ScrollViewer>
-                        <ScrollViewer x:Name="ScrollProtected" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
-                                      CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,6,0,76" Visibility="Collapsed">
-                            <StackPanel x:Name="PnlProtectedApps"/>
-                        </ScrollViewer>
-                        <Grid x:Name="RunningView" Visibility="Collapsed">
+                    </Grid>
+                </Border>
+
+                <!-- Lists. Normal window: one card at a time, picked with the tabs. Maximized: all three side by side. -->
+                <Grid x:Name="Lists" Grid.Row="3" Grid.ColumnSpan="2">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="CardBackground" Grid.ColumnSpan="3" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8">
+                        <Grid x:Name="BodyBackground" OpacityMask="{StaticResource ListFade}">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                            <StackPanel x:Name="HeadBackground" Visibility="Collapsed" Margin="18,14,16,6">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Background" FontSize="15" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding Text, ElementName=TabBackgroundCount}" FontSize="15" Foreground="{DynamicResource Secondary}" Margin="7,0,0,0" Typography.NumeralAlignment="Tabular"/>
+                                </StackPanel>
+                                <TextBlock Text="Runs without a window. What Purge closes comes first." FontSize="11.5" Foreground="{DynamicResource Secondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                            <ScrollViewer x:Name="ScrollTargets" Grid.Row="1" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,6,0,76">
+                                <StackPanel x:Name="PnlTargetApps"/>
+                            </ScrollViewer>
+                        </Grid>
+                    </Border>
+                    <Border x:Name="CardProtected" Grid.ColumnSpan="3" Visibility="Collapsed" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8">
+                        <Grid x:Name="BodyProtected" OpacityMask="{StaticResource ListFade}">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                            <StackPanel x:Name="HeadProtected" Visibility="Collapsed" Margin="18,14,16,6">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Protected" FontSize="15" FontWeight="SemiBold"/>
+                                    <TextBlock Text="{Binding Text, ElementName=TabProtectedCount}" FontSize="15" Foreground="{DynamicResource Secondary}" Margin="7,0,0,0" Typography.NumeralAlignment="Tabular"/>
+                                </StackPanel>
+                                <TextBlock Text="Open on screen, kept by you, or in a terminal." FontSize="11.5" Foreground="{DynamicResource Secondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                            </StackPanel>
+                            <ScrollViewer x:Name="ScrollProtected" Grid.Row="1" Template="{StaticResource OverlayScroll}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          CanContentScroll="False" lg:SmoothScroll.Enabled="True" Padding="0,6,0,76">
+                                <StackPanel x:Name="PnlProtectedApps"/>
+                            </ScrollViewer>
+                        </Grid>
+                    </Border>
+                    <Border x:Name="CardRunning" Grid.ColumnSpan="3" Visibility="Collapsed" CornerRadius="14" Background="{DynamicResource Section}" BorderBrush="{DynamicResource SectionRim}" BorderThickness="0.8">
+                        <Grid x:Name="BodyRunning" OpacityMask="{StaticResource ListFade}">
+                        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
+                        <StackPanel x:Name="HeadRunning" Visibility="Collapsed" Margin="18,14,16,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock Text="All Running" FontSize="15" FontWeight="SemiBold"/>
+                                <TextBlock Text="{Binding Text, ElementName=TabRunningCount}" FontSize="15" Foreground="{DynamicResource Secondary}" Margin="7,0,0,0" Typography.NumeralAlignment="Tabular"/>
+                            </StackPanel>
+                            <TextBlock Text="Every process and active service, one row each." FontSize="11.5" Foreground="{DynamicResource Secondary}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <Grid x:Name="RunningView" Grid.Row="1">
                             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
                             <Grid Margin="12,9,12,5">
                                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -558,7 +617,9 @@ $xaml = @'
                                 <StackPanel x:Name="PnlRunning"/>
                             </ScrollViewer>
                         </Grid>
-                        <StackPanel x:Name="EmptyState" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,64" Visibility="Collapsed">
+                        </Grid>
+                    </Border>
+                        <StackPanel x:Name="EmptyState" Grid.ColumnSpan="3" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0,0,0,64" Visibility="Collapsed">
                             <Grid Width="52" Height="52" HorizontalAlignment="Center">
                                 <Ellipse x:Name="EmptyBadge" Fill="{DynamicResource Green}"/>
                                 <Viewbox Width="26" Height="26">
@@ -569,8 +630,7 @@ $xaml = @'
                             <TextBlock x:Name="EmptyTitle" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,12,0,3"/>
                             <TextBlock x:Name="EmptyBody" FontSize="12" Foreground="{DynamicResource Secondary}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="290"/>
                         </StackPanel>
-                    </Grid>
-                </Border>
+                </Grid>
             </Grid>
         </Grid>
 
@@ -641,7 +701,8 @@ $window = [System.Windows.Markup.XamlReader]::Load($reader)
 # Get Controls
 $ui = @{}
 foreach ($name in @(
-        'Root', 'RootScale', 'SceneContainer', 'Body', 'TitleBar', 'Traffic', 'BtnClose', 'BtnMinimize', 'BtnZoom', 'GlyphClose', 'GlyphMin',
+        'Root', 'RootScale', 'SceneContainer', 'Body', 'TitleBar', 'Traffic', 'BtnClose', 'BtnMinimize', 'BtnZoom', 'GlyphClose', 'GlyphMin', 'GlyphZoom', 'Scene', 'SideCol', 'Hero', 'Seg', 'Lists', 'SideCard', 'PnlTop', 'ActionBar',
+        'CardBackground', 'CardProtected', 'CardRunning', 'BodyBackground', 'BodyProtected', 'BodyRunning', 'HeadBackground', 'HeadProtected', 'HeadRunning',
         'AppIcon', 'TxtSubtitle', 'Tools', 'BtnRescan', 'RescanSpin', 'BtnConfig', 'IcoGear', 'Ring', 'TxtPercent', 'TxtUsedValue', 'TxtUsedTotal', 'TxtReclaimValue', 'TxtReclaimUnit',
         'ChipTargets', 'ChipProtected', 'ChipAdmin', 'ChipAdminIcon', 'ChipAdminText', 'ChipSimulation', 'SegTrack', 'SegThumb',
         'TabBackground', 'TabBackgroundLabel', 'TabBackgroundCount', 'TabProtected', 'TabProtectedLabel', 'TabProtectedCount',
@@ -688,8 +749,10 @@ function Update-WindowActiveState {
         $ui.BtnClose.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#E0443E')
         $ui.BtnMinimize.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#FEBC2E')
         $ui.BtnMinimize.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#DEA123')
+        $ui.BtnZoom.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#28C840')
+        $ui.BtnZoom.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString('#1AAB29')
     } else {
-        foreach ($b in @($ui.BtnClose, $ui.BtnMinimize)) {
+        foreach ($b in @($ui.BtnClose, $ui.BtnMinimize, $ui.BtnZoom)) {
             $b.SetResourceReference([System.Windows.Controls.Control]::BackgroundProperty, 'TrafficOff')
             $b.SetResourceReference([System.Windows.Controls.Control]::BorderBrushProperty, 'TrafficOffRim')
         }
@@ -1087,11 +1150,16 @@ $ui.Hud.RenderTransform = $hudTransform
 $ui.Hud.RenderTransformOrigin = [System.Windows.Point]::new(0.5, 0.5)
 
 $script:TabOrder = @('Background', 'Protected', 'Running')
+# Zoomed = the green button: the window fills the screen and shows all three lists at once, with no tabs
+$script:Zoomed = $false
+$script:ZoomBusy = $false
+$script:RailWidth = 0
+function Test-TabShown([string]$tab) { $script:Zoomed -or $script:ActiveTab -eq $tab }
 function Get-TabParts([string]$tab) {
     switch ($tab) {
-        'Running'   { @{ Label = $ui.TabRunningLabel; Scroll = $ui.RunningView } }
-        'Protected' { @{ Label = $ui.TabProtectedLabel; Scroll = $ui.ScrollProtected } }
-        default     { @{ Label = $ui.TabBackgroundLabel; Scroll = $ui.ScrollTargets } }
+        'Running'   { @{ Label = $ui.TabRunningLabel; Scroll = $ui.CardRunning } }
+        'Protected' { @{ Label = $ui.TabProtectedLabel; Scroll = $ui.CardProtected } }
+        default     { @{ Label = $ui.TabBackgroundLabel; Scroll = $ui.CardBackground } }
     }
 }
 function Update-ThumbGeometry {
@@ -1103,15 +1171,20 @@ function Update-ThumbGeometry {
 
 function Update-EmptyState {
     $showEmpty = $false
+    # One shared badge: it sits over the whole list, or over the empty column when all three are on screen
+    $column = 0
+    if ($script:Zoomed -and $script:TargetGroupCount -gt 0) { $column = 1 }
+    [System.Windows.Controls.Grid]::SetColumn($ui.EmptyState, $column)
+    [System.Windows.Controls.Grid]::SetColumnSpan($ui.EmptyState, $(if ($script:Zoomed) { 1 } else { 3 }))
     if ($script:HasScanned) {
-        if ($script:ActiveTab -eq 'Background' -and $script:TargetGroupCount -eq 0) {
+        if ((Test-TabShown 'Background') -and $script:TargetGroupCount -eq 0) {
             $showEmpty = $true
             $ui.EmptyBadge.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Green')
             $ui.EmptyGlyph.Data = [System.Windows.Media.Geometry]::Parse($Glyphs.Check)
             $ui.EmptyGlyph.Fill = $null
             $ui.EmptyTitle.Text = 'All Clear'
             $ui.EmptyBody.Text = 'Nothing is running in the background right now.'
-        } elseif ($script:ActiveTab -eq 'Protected' -and $script:ProtectedCount -eq 0) {
+        } elseif ((Test-TabShown 'Protected') -and $script:ProtectedCount -eq 0) {
             $showEmpty = $true
             $ui.EmptyBadge.SetResourceReference([System.Windows.Shapes.Shape]::FillProperty, 'Blue')
             $ui.EmptyGlyph.Data = [System.Windows.Media.Geometry]::Parse($Glyphs.Shield)
@@ -1124,6 +1197,7 @@ function Update-EmptyState {
 }
 
 function Select-Tab([string]$tab, [bool]$animate = $true) {
+    if ($script:Zoomed) { return }   # every list is already on screen
     if ($tab -eq $script:ActiveTab -and $animate) { return }
     $script:ActiveTab = $tab
     if ($tab -eq 'Running' -and $script:RunningDirty) { Update-RunningView }
@@ -1211,7 +1285,7 @@ $script:SearchTimer.Add_Tick({ $script:SearchTimer.Stop(); Update-RunningView })
 $ui.TaskSearch.Add_TextChanged({ $script:SearchTimer.Stop(); $script:SearchTimer.Start() })
 $ui.ScrollRunning.Add_ScrollChanged({
     param($s, $e)
-    if ($script:ActiveTab -eq 'Running' -and $e.VerticalChange -gt 0 -and $s.ScrollableHeight - $s.VerticalOffset -lt 360) { Add-RunningBatch }
+    if ((Test-TabShown 'Running') -and $e.VerticalChange -gt 0 -and $s.ScrollableHeight - $s.VerticalOffset -lt 360) { Add-RunningBatch }
 })
 foreach ($key in 'Memory','Cpu','Io','Name') {
     $ui["Sort$key"].Tag = $key
@@ -1319,7 +1393,7 @@ function Update-FromScan($data) {
     $ui.PnlTargetApps.Children.Clear()
     $ui.PnlProtectedApps.Children.Clear()
     $ui.PnlRunning.Children.Clear()
-    if ($script:ActiveTab -eq 'Running') { Update-RunningView }
+    if (Test-TabShown 'Running') { Update-RunningView }
 
     # Rows arrive sorted by section; each section gets a small header. Only the first rows animate in.
     foreach ($list in @(@{ Items = $background; Panel = $ui.PnlTargetApps; Tab = 'Background' }, @{ Items = $protected; Panel = $ui.PnlProtectedApps; Tab = 'Protected' })) {
@@ -1363,7 +1437,7 @@ function Update-FromScan($data) {
                 $lastSection = $it.Section
             }
             $isLast = ($i -eq $items.Count - 1) -or ($items[$i + 1].Section -ne $it.Section)
-            $index = if ($script:ActiveTab -eq $list.Tab -and $i -lt 20) { $i } else { -1 }
+            $index = if ((Test-TabShown $list.Tab) -and $i -lt 20) { $i } else { -1 }
             [void]$list.Panel.Children.Add((New-AppRow -Item $it -Last $isLast -Index $index))
         }
     }
@@ -1372,6 +1446,158 @@ function Update-FromScan($data) {
     Update-Hero ([double]$data.TargetBytes) ([double]$data.PhysicalBytes)
     Update-PurgeButton
     Update-EmptyState
+    if ($script:Zoomed) { Update-TopUsers }
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Zoom: the green button. Everything on one screen: memory and the biggest users on the left, then Background,
+# Protected and All Running side by side. The same rows and the same scan as the small window; only the layout moves.
+# ---------------------------------------------------------------------------------------------------------------
+function Get-WorkAreaDip {
+    # The screen the window is on, without the taskbar, in WPF units
+    $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+    $area = [System.Windows.Forms.Screen]::FromHandle($hwnd).WorkingArea
+    $toDip = [System.Windows.PresentationSource]::FromVisual($window).CompositionTarget.TransformFromDevice
+    $topLeft = $toDip.Transform([System.Windows.Point]::new($area.Left, $area.Top))
+    $bottomRight = $toDip.Transform([System.Windows.Point]::new($area.Right, $area.Bottom))
+    [System.Windows.Rect]::new($topLeft, $bottomRight)
+}
+
+# Side rail: memory added up per app ("chrome x23"), which the one-row-per-process list does not show
+function Update-TopUsers {
+    $panel = $ui.PnlTop
+    $panel.Children.Clear()
+    $groups = @($script:RunningItems | Where-Object { $_.Kind -ne 'service' -and $_.Bytes -gt 0 } | Group-Object Name | ForEach-Object {
+            [pscustomobject]@{ Name = $_.Name; Count = $_.Count; Bytes = [double](($_.Group | Measure-Object -Property Bytes -Sum).Sum) }
+        } | Sort-Object Bytes -Descending | Select-Object -First 14)
+    if ($groups.Count -eq 0) { return }
+    $max = [Math]::Max(1.0, $groups[0].Bytes)
+    foreach ($group in $groups) {
+        $row = [System.Windows.Controls.Border]::new()
+        $row.Padding = [System.Windows.Thickness]::new(18, 7, 16, 8)
+        $row.Background = [System.Windows.Media.Brushes]::Transparent
+        $row.Cursor = [System.Windows.Input.Cursors]::Hand
+        $row.Tag = "$($group.Name).exe"
+        $row.ToolTip = "Show $($group.Name).exe in All Running. Click again to clear."
+        $stack = [System.Windows.Controls.StackPanel]::new()
+        $line = [System.Windows.Controls.DockPanel]::new()
+        $size = [System.Windows.Controls.TextBlock]::new()
+        $size.Text = Format-Bytes $group.Bytes
+        $size.FontSize = 12; $size.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $size.FontFamily = $window.FindResource('Rounded')
+        [System.Windows.Controls.DockPanel]::SetDock($size, 'Right')
+        $name = [System.Windows.Controls.TextBlock]::new()
+        $name.FontSize = 12.5; $name.TextTrimming = [System.Windows.TextTrimming]::CharacterEllipsis
+        $nameRun = [System.Windows.Documents.Run]::new($group.Name)
+        $nameRun.FontWeight = [System.Windows.FontWeights]::Medium
+        [void]$name.Inlines.Add($nameRun)
+        if ($group.Count -gt 1) {
+            $countRun = [System.Windows.Documents.Run]::new("  x$($group.Count)")
+            $countRun.SetResourceReference([System.Windows.Documents.TextElement]::ForegroundProperty, 'Secondary')
+            [void]$name.Inlines.Add($countRun)
+        }
+        [void]$line.Children.Add($size); [void]$line.Children.Add($name)
+        # A bar: this app against the biggest one
+        $bar = [System.Windows.Controls.Grid]::new()
+        $bar.Height = 4; $bar.Margin = [System.Windows.Thickness]::new(0, 6, 0, 0)
+        $share = [Math]::Max(0.02, [Math]::Min(1.0, $group.Bytes / $max))
+        $used = [System.Windows.Controls.ColumnDefinition]::new(); $used.Width = [System.Windows.GridLength]::new($share, 'Star')
+        $rest = [System.Windows.Controls.ColumnDefinition]::new(); $rest.Width = [System.Windows.GridLength]::new(1 - $share, 'Star')
+        $bar.ColumnDefinitions.Add($used); $bar.ColumnDefinitions.Add($rest)
+        $track = [System.Windows.Controls.Border]::new(); $track.CornerRadius = [System.Windows.CornerRadius]::new(2)
+        $track.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'Fill')
+        [System.Windows.Controls.Grid]::SetColumnSpan($track, 2)
+        $fill = [System.Windows.Controls.Border]::new(); $fill.CornerRadius = [System.Windows.CornerRadius]::new(2)
+        $fill.Background = [System.Windows.Media.LinearGradientBrush]::new($window.FindResource('CyanColor'), $window.FindResource('BlueColor'), 0)
+        [void]$bar.Children.Add($track); [void]$bar.Children.Add($fill)
+        [void]$stack.Children.Add($line); [void]$stack.Children.Add($bar)
+        $row.Child = $stack
+        $row.Add_MouseEnter({ param($s, $e) $s.SetResourceReference([System.Windows.Controls.Border]::BackgroundProperty, 'RowHover') })
+        $row.Add_MouseLeave({ param($s, $e) $s.Background = [System.Windows.Media.Brushes]::Transparent })
+        $row.Add_MouseLeftButtonUp({
+            param($s, $e)
+            $ui.TaskSearch.Text = if ($ui.TaskSearch.Text -eq $s.Tag) { '' } else { $s.Tag }
+            $e.Handled = $true
+        })
+        [void]$panel.Children.Add($row)
+    }
+}
+
+# The action bar floats over the bottom of the list (small window) or of the side rail (zoomed)
+function Update-ActionBarPlace {
+    if ($script:Zoomed) {
+        $inner = $script:RailWidth - 12
+        $ui.ActionBar.HorizontalAlignment = 'Left'
+        $ui.ActionBar.Margin = [System.Windows.Thickness]::new(12 + [Math]::Max(0.0, ($inner - $ui.ActionBar.ActualWidth) / 2), 0, 0, 24)
+    } else {
+        $ui.ActionBar.HorizontalAlignment = 'Center'
+        $ui.ActionBar.Margin = [System.Windows.Thickness]::new(0, 0, 0, 24)
+    }
+}
+
+function Set-ZoomLayout([bool]$on) {
+    $script:Zoomed = $on
+    if ($on) {
+        $script:RestoreBounds = @($window.Left, $window.Top, $window.Width, $window.Height)
+        $area = Get-WorkAreaDip
+        $window.Left = $area.Left; $window.Top = $area.Top; $window.Width = $area.Width; $window.Height = $area.Height
+    } elseif ($script:RestoreBounds) {
+        $window.Width = $script:RestoreBounds[2]; $window.Height = $script:RestoreBounds[3]
+        $window.Left = $script:RestoreBounds[0]; $window.Top = $script:RestoreBounds[1]
+    }
+    $grid = [System.Windows.Controls.Grid]
+    $script:RailWidth = if ($on) { [Math]::Round([Math]::Max(372, [Math]::Min(420, $window.Width * 0.215))) } else { 0 }
+    $ui.SideCol.Width = [System.Windows.GridLength]::new($script:RailWidth)
+    $ui.Seg.Visibility = if ($on) { 'Collapsed' } else { 'Visible' }
+    $ui.SideCard.Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+    $grid::SetColumnSpan($ui.Hero, $(if ($on) { 1 } else { 2 }))
+    $ui.Hero.Margin = [System.Windows.Thickness]::new(0, 0, $(if ($on) { 12 } else { 0 }), 0)
+    $grid::SetColumn($ui.Lists, $(if ($on) { 1 } else { 0 }))
+    $grid::SetColumnSpan($ui.Lists, $(if ($on) { 1 } else { 2 }))
+    $grid::SetRow($ui.Lists, $(if ($on) { 1 } else { 3 }))
+    $grid::SetRowSpan($ui.Lists, $(if ($on) { 3 } else { 1 }))
+
+    $fade = $window.FindResource('ListFade')
+    $scrolls = @{ Background = $ui.ScrollTargets; Protected = $ui.ScrollProtected; Running = $ui.ScrollRunning }
+    for ($i = 0; $i -lt $script:TabOrder.Count; $i++) {
+        $tab = $script:TabOrder[$i]
+        $card = $ui["Card$tab"]
+        $grid::SetColumn($card, $(if ($on) { $i } else { 0 }))
+        $grid::SetColumnSpan($card, $(if ($on) { 1 } else { 3 }))
+        $card.Margin = [System.Windows.Thickness]::new(0, 0, $(if ($on -and $i -lt 2) { 12 } else { 0 }), 0)
+        $card.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
+        $card.Opacity = 1
+        $card.Visibility = if ($on -or $tab -eq $script:ActiveTab) { 'Visible' } else { 'Collapsed' }
+        $ui["Head$tab"].Visibility = if ($on) { 'Visible' } else { 'Collapsed' }
+        # Nothing floats over these lists when zoomed, so they run to the bottom edge without the fade
+        $ui["Body$tab"].OpacityMask = if ($on) { $null } else { $fade }
+        $pad = $scrolls[$tab].Padding
+        $scrolls[$tab].Padding = [System.Windows.Thickness]::new(0, $pad.Top, 0, $(if ($on) { 10 } else { 76 }))
+    }
+    $ui.GlyphZoom.Data = [System.Windows.Media.Geometry]::Parse($(if ($on) { 'M3.3,3.3 L3.3,0 L0,3.3 Z M3.7,3.7 L7,3.7 L3.7,7 Z' } else { 'M0.7,0.7 L4.6,0.7 L0.7,4.6 Z M6.3,6.3 L2.4,6.3 L6.3,2.4 Z' }))
+    $ui.BtnZoom.ToolTip = if ($on) { 'Back to the small window (F11 or Esc)' } else { 'Show everything on one screen (F11)' }
+    if ($on) {
+        if ($script:RunningDirty) { Update-RunningView }
+        Update-TopUsers
+    }
+    Update-ActionBarPlace
+    Update-EmptyState
+}
+
+function Switch-Zoom {
+    if ($script:ZoomBusy -or $script:Closing) { return }
+    $script:ZoomBusy = $true
+    # A see-through window cannot be resized smoothly: fade out, change, fade back in
+    Fade $ui.Root 0 110
+    Invoke-Later 125 {
+        try { Set-ZoomLayout (-not $script:Zoomed) }
+        finally {
+            Fade $ui.Root 1 220
+            [LiquidGlass.GlassSurface]::TrackAll(900)
+            $script:ZoomBusy = $false
+            Invoke-Later 40 { Update-ThumbGeometry; Update-ActionBarPlace }
+        }
+    }
 }
 
 # Lists from targets.json: "whitelistProcesses" / "keepServices" (never close) and "releasedProcesses" /
@@ -1893,11 +2119,17 @@ function Close-Animated {
 # ---------------------------------------------------------------------------------------------------------------
 # Wiring
 # ---------------------------------------------------------------------------------------------------------------
-$ui.TitleBar.Add_MouseLeftButtonDown({ param($s, $e) if ($e.ClickCount -eq 1) { try { $window.DragMove() } catch {} } })
+$ui.TitleBar.Add_MouseLeftButtonDown({
+    param($s, $e)
+    if ($e.ClickCount -eq 2) { Switch-Zoom }
+    elseif ($e.ClickCount -eq 1 -and -not $script:Zoomed) { try { $window.DragMove() } catch {} }
+})
+$ui.BtnZoom.Add_Click({ Switch-Zoom })
+$ui.ActionBar.Add_SizeChanged({ if ($script:Zoomed) { Update-ActionBarPlace } })
 $ui.BtnClose.Add_Click({ Close-Animated })
 $ui.BtnMinimize.Add_Click({ $window.WindowState = [System.Windows.WindowState]::Minimized })
-$ui.Traffic.Add_MouseEnter({ Fade $ui.GlyphClose 1 100; Fade $ui.GlyphMin 1 100 })
-$ui.Traffic.Add_MouseLeave({ Fade $ui.GlyphClose 0 160; Fade $ui.GlyphMin 0 160 })
+$ui.Traffic.Add_MouseEnter({ Fade $ui.GlyphClose 1 100; Fade $ui.GlyphMin 1 100; Fade $ui.GlyphZoom 1 100 })
+$ui.Traffic.Add_MouseLeave({ Fade $ui.GlyphClose 0 160; Fade $ui.GlyphMin 0 160; Fade $ui.GlyphZoom 0 160 })
 $ui.BtnRescan.Add_Click({ Start-Scan })
 $ui.BtnConfig.Add_Click({ Open-Config })
 $ui.BtnPurge.Add_Click({ Start-Purge })
@@ -1916,7 +2148,9 @@ $window.Add_PreviewKeyDown({
     $ctrl = ([System.Windows.Input.Keyboard]::Modifiers -band [System.Windows.Input.ModifierKeys]::Control) -ne 0
     if ($e.Key -eq 'F5' -or ($ctrl -and $e.Key -eq 'R')) { Start-Scan; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'F') { Select-Tab 'Running'; [void]$ui.TaskSearch.Focus(); $ui.TaskSearch.SelectAll(); $e.Handled = $true }
-    elseif ($e.Key -eq 'Escape' -and $script:ActiveTab -eq 'Running' -and $ui.TaskSearch.Text) { $ui.TaskSearch.Clear(); $e.Handled = $true }
+    elseif ($e.Key -eq 'F11') { Switch-Zoom; $e.Handled = $true }
+    elseif ($e.Key -eq 'Escape' -and (Test-TabShown 'Running') -and $ui.TaskSearch.Text) { $ui.TaskSearch.Clear(); $e.Handled = $true }
+    elseif ($e.Key -eq 'Escape' -and $script:Zoomed) { Switch-Zoom; $e.Handled = $true }
     elseif ($e.Key -eq 'Escape' -or ($ctrl -and $e.Key -eq 'W')) { Close-Animated; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'D1') { Select-Tab 'Background'; $e.Handled = $true }
     elseif ($ctrl -and $e.Key -eq 'D2') { Select-Tab 'Protected'; $e.Handled = $true }

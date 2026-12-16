@@ -33,6 +33,8 @@ To remove the shortcuts, run `Install.cmd -Uninstall`, then delete the folder.
 
 ## How Purge works
 
+The **green button** next to minimize (or `F11`, or a double-click on the title bar) fills the screen and shows everything at once, with no tabs: memory and the biggest memory users per app on the left, then Background, Protected and All Running side by side. Click an app under Biggest Memory Users to filter All Running to it. Click the green button again to go back to the small window.
+
 **Background** (`Ctrl+1`) lists potential targets first and skipped items below. **Protected** (`Ctrl+2`) includes open apps, terminal work and kept apps. Search filters only the All Running view. Purge checks the full set of eligible targets.
 
 The shared engine reads processes across sessions and Windows services that are running, paused or transitioning. It checks windows, parent relationships, user identity, service hosts, configuration and rules for Windows components, hardware, security, network connections and work in progress. If service discovery fails, it stops the scan. Missing or invalid `targets.json` blocks cleanup.
